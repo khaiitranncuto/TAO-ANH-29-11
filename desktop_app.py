@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import socket
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ def request(path, payload=None):
 
 
 def main():
+    global BASE, PORT
     import webview
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -49,6 +51,13 @@ def main():
 
     process = None
     try:
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", PORT))
+            except OSError:
+                probe.bind(("127.0.0.1", 0))
+                PORT = probe.getsockname()[1]
+                BASE = f"http://127.0.0.1:{PORT}"
         directory = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
         backend = directory / "TOOL-V1-RING-Server.exe"
         command = [str(backend)] if getattr(sys, "frozen", False) else [sys.executable, str(directory / "tool_exe.py")]
@@ -75,7 +84,7 @@ def main():
                 raise RuntimeError("Chưa kết nối được server sau 90 giây.")
             time.sleep(.2)
 
-        window = webview.create_window(TITLE, BASE, width=1440, height=920, min_size=(760, 560),
+        window = webview.create_window(TITLE, html="<html><body style='background:#080d17;color:white'>Đang mở TOOL V1 RING…</body></html>", width=1440, height=920, min_size=(760, 560),
                                        background_color="#080d17")
         preparation_file = log_dir / "preparation.json"
         try:
@@ -129,6 +138,8 @@ def main():
                 window.load_html(preparation_html)
                 preparation_api.retry()
             window.events.shown += show_preparation
+        else:
+            window.events.shown += lambda: window.load_url(BASE)
 
         def closing():
             try:

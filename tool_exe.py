@@ -20,12 +20,17 @@ def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=5050)
+    parser.add_argument("--prepare-all", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     ffmpeg_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "ffmpeg"
     if (ffmpeg_dir / "ffmpeg.exe").is_file():
         os.environ["PATH"] = str(ffmpeg_dir) + os.pathsep + os.environ.get("PATH", "")
+    if args.prepare_all:
+        import runpy
+        runpy.run_path(str(ffmpeg_dir.parent / "prepare_runtime.py"), run_name="__main__")
+        return 0
 
     from app import serve_tool
 

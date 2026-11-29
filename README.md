@@ -34,7 +34,9 @@ Mỗi lượt ghi báo cáo JSON theo đường dẫn `%LOCALAPPDATA%/FlowLinkTe
 
 ## Chạy ứng dụng
 
-Tải gói Windows trong mục **Releases**, giải nén cả thư mục `TOOL-V1-RING` và mở `TOOL-V1-RING.exe`. Giữ thư mục `_internal` cạnh file chạy. Bản Windows đã kèm Python và FFmpeg. Nhấn vào địa chỉ hiện trong Terminal để mở giao diện trên trình duyệt.
+Trong mục **Releases**, tải `TOOL-V1-RING-Setup.exe` và chạy bộ cài. Sau khi cài, mở biểu tượng **TOOL V1 RING** trên Desktop. Giao diện mở trong cửa sổ ứng dụng riêng.
+
+Bộ cài có Python, FFmpeg và thư viện. Máy thiếu WebView2 sẽ được chạy trình cài Microsoft. Lần mở đầu cần mạng và đủ dung lượng để chuẩn bị model Kokoro, VieNeu, xóa logo, Ollama và `qwen3:4b`. Màn hình chuẩn bị hiển thị trạng thái và nút thử lại khi lỗi. Windows có thể yêu cầu quyền cài các phần mềm bổ sung. Tài khoản Flow do người dùng đăng nhập.
 
 Để chạy từ mã nguồn:
 

@@ -1,0 +1,5 @@
+TOOL V1 RING DÙNG PLAYWRIGHT TRỰC TIẾP
+
+Bấm Mở tại account để đăng nhập Google Flow trong profile riêng của account đó.
+Tool tạo ảnh qua Playwright. Giữ thư mục flow_extension cạnh app.py vì
+Playwright dùng phần xử lý giao diện Flow trong flow-content.js.

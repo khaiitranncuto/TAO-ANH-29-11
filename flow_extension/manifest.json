@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Tool V1 Ring Flow Native Bridge",
+  "version": "1.5.1",
+  "description": "Extension-owned worker pipeline for Google Flow.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "windows",
+    "downloads",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:5050/*",
+    "https://labs.google/*",
+    "https://flow.google.com/*",
+    "https://*.google.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://*.gstatic.com/*"
+  ],
+  "background": {
+    "service_worker": "background-loader-v151.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://labs.google/*",
+        "https://flow.google.com/*"
+      ],
+      "js": [
+        "flow-content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

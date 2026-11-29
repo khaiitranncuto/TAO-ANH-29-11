@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ app_name }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='audio-segment-editor') }}">
+</head>
+<body data-ui-tab="{{ ui_tab_id }}">
+  <header class="app-header">
+    <div class="brand"><span class="brand-mark">R</span><div><span class="eyebrow">PYTHON WEB</span><h1>{{ app_name }}</h1></div></div>
+    <nav class="page-tabs" aria-label="Chức năng">
+      <button class="page-tab" data-page="input-page">Đầu vào</button>
+      <button class="page-tab active" data-page="audio-page">Tạo và tách audio</button>
+      <button class="page-tab" data-page="image-page">Tạo Ảnh</button>
+      <button class="page-tab" data-page="settings-page">Cài đặt</button>
+    </nav>
+    <span id="connection" class="pill">Đang kết nối</span>
+  </header>
+
+  <main id="input-page" class="page">
+    <div class="page-heading"><h2>Đầu vào</h2></div>
+    <section class="panel full-width voice-workflow">
+      <div class="voice-actions">
+        <button id="voice-queue-add" type="button">Thêm file TXT</button>
+        <button id="voice-quick" class="primary" type="button" disabled>Tạo nhanh</button>
+        <button id="voice-continue" type="button" disabled>Tiếp tục</button>
+      </div>
+      <p id="voice-queue-settings"></p>
+      <ol id="voice-queue" class="voice-queue"></ol>
+    </section>
+  </main>
+
+  <main id="audio-page" class="page active">
+    <div class="page-heading"><h2>Tạo và tách audio</h2></div>
+    <section class="panel full-width voice-workflow">
+      <div class="panel-title"><h3>Tạo giọng đọc</h3></div>
+      <div class="file-grid">
+        <label for="voice-txt">File TXT</label><input id="voice-txt" readonly placeholder="Chọn file .txt"><button id="voice-pick" type="button">Chọn</button>
+        <label for="voice-output">Nơi xuất audio</label>
+        <div class="voice-output-field">
+          <input id="voice-output" readonly placeholder="Để trống để lưu audio trong dự án">
+          <button id="voice-output-clear" type="button" aria-label="Xóa nơi xuất audio riêng" disabled>Xóa</button>
+        </div>
+        <button id="voice-output-pick" type="button">Chọn</button>
+      </div>
+      <details class="voice-picker">
+        <summary>
+          <span>Giọng đọc</span>
+          <span id="voice-selected">Đang tải giọng…</span>
+        </summary>
+        <div class="voice-picker-body">
+          <div class="voice-preview">
+            <label for="voice-preview-text">Văn bản nghe thử</label>
+            <textarea id="voice-preview-text" rows="2" maxlength="1000" placeholder="Để trống để nghe ngay bản mẫu dài đã tải sẵn"></textarea>
+            <audio id="voice-preview-player" controls hidden></audio>
+          </div>
+          <div id="voice-languages" class="voice-languages" role="tablist" aria-label="Ngôn ngữ giọng đọc"></div>
+          <div id="voice-catalog" class="voice-catalog" aria-label="Chọn giọng đọc"></div>
+        </div>
+      </details>
+      <div class="voice-actions">
+        <label>Số luồng tạo giọng <input id="voice-threads" type="number" min="1" max="16" value="2"></label>
+        <button id="voice-create" class="primary" type="button" disabled>Tạo giọng</button>
+        <button id="voice-manual-continue" type="button" disabled>Tiếp tục</button>
+      </div>
+      <progress id="voice-progress" max="100" value="0" aria-label="Tiến độ tạo giọng"></progress>
+      <p id="voice-status" role="status">Chưa tạo giọng</p>
+      <ul id="voice-manual-jobs" class="voice-queue"></ul>
+    </section>
+    <div class="page-heading"><div><h2>Tách audio</h2><p>Tách audio theo mốc SRT, ghép đoạn theo giới hạn từ và xuất MP3 tự động.</p></div><span id="audio-running-badge" class="state-badge">SẴN SÀNG</span></div>
+
+    <section class="panel full-width">
+      <div class="panel-title"><div><h3>Đầu vào và đầu ra</h3><p>Chọn ba file nguồn trên máy tính</p></div></div>
+      <div class="file-grid">
+        <input id="audio-voice-job-id" type="hidden">
+        <label for="audio-txt">File TXT nội dung</label><input id="audio-txt" type="text" placeholder="Chọn file nội dung .txt" readonly><button class="pick-file" data-kind="txt" data-target="audio-txt">Chọn</button>
+        <label for="audio-srt">File SRT mốc thời gian</label><input id="audio-srt" type="text" placeholder="Chọn file phụ đề .srt" readonly><button class="pick-file" data-kind="srt" data-target="audio-srt">Chọn</button>
+        <label for="audio-media">File Audio / Video</label><input id="audio-media" type="text" placeholder="Chọn file audio hoặc video" readonly><button class="pick-file" data-kind="media" data-target="audio-media">Chọn</button>
+        <label for="project-name">Tên dự án</label><input id="project-name" type="text" placeholder="Ví dụ: Video_truyen_01"><button id="auto-project-name">Tự đặt</button>
+        <label for="project-parent">Nơi xuất dự án</label><input id="project-parent" type="text" placeholder="Mặc định trong Downloads / TOOL V1 RING" readonly><button class="pick-file" data-kind="folder" data-target="project-parent">Chọn</button>
+      </div>
+      <div class="output-row"><div><span>Thư mục dự án chung</span><strong id="audio-output">Sẽ gồm: 01_AUDIO · 02_IMAGE · prompts.json</strong></div></div>
+      <div class="voice-transfer"><button id="voice-transfer" type="button" disabled>Chuyển tiếp</button></div>
+    </section>
+
+    <section class="panel full-width">
+      <div class="panel-title"><div><h3>Thiết lập tách audio</h3><p>Điều chỉnh cách gộp các mốc phụ đề</p></div></div>
+      <div class="setting-cards">
+        <div class="setting-card"><div><label for="max-words">Giới hạn từ / đoạn</label><p>Các mốc liền nhau được gộp đến giới hạn này</p></div><div class="inline-control"><input id="limit-enabled" type="checkbox" checked><input id="max-words" type="number" min="1" max="500" value="18"><span>từ</span></div></div>
+        <div class="setting-card"><div><label for="audio-language">Ngôn ngữ</label><p>Dùng để ghi nhận cấu hình nội dung</p></div><select id="audio-language"><option value="vi">Vietnamese (vi)</option><option value="en">English (en)</option><option value="auto">Tự động</option></select></div>
+      </div>
+    </section>
+
+    <section class="panel full-width action-panel">
+      <div><span class="section-kicker">XỬ LÝ</span><h3>Tạo audio</h3><p id="audio-status">Trạng thái: Chờ tách audio</p></div>
+      <div class="audio-actions"><button id="start-audio" class="primary">Tách audio</button><button id="stop-audio" class="danger">Dừng</button><button id="open-audio-folder">Mở thư mục</button></div>
+      <div class="progress-track"><div id="audio-progress-bar"></div></div>
+      <div id="audio-warning" class="warning" hidden></div>
+    </section>
+
+    <section class="panel full-width audio-results-panel">
+      <div class="panel-title"><div><h3>Kết quả tách audio</h3><p id="audio-count">Chưa có kết quả</p></div></div>
+      <div class="table-wrap"><table><thead><tr><th>STT</th><th>Mốc nguồn</th><th>Nội dung đoạn</th><th>File audio xuất ra</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody id="audio-results"><tr><td colspan="6" class="empty-cell">Kết quả sẽ xuất hiện tại đây khi bắt đầu xử lý.</td></tr></tbody></table></div>
+    </section>
+  </main>
+
+  <main id="image-page" class="page">
+    <div class="page-heading"><h2>Tạo Ảnh Flow</h2></div>
+    <section class="panel styles-panel full-width">
+      <div class="panel-title"><div><h3>Style hình ảnh</h3><p>Tạo style mới và quản lý các style đã lưu trong cùng một khu vực</p></div><button id="new-style">+ Style mới</button></div>
+      <div class="style-workspace">
+        <div id="style-card" class="style-column style-create-column">
+          <div class="style-column-title">
+            <span>THÊM STYLE MỚI</span><small id="style-edit-mode">Đang tạo style mới</small>
+            <button type="button" id="toggle-style-mode" aria-pressed="false" aria-controls="local-style-fields">Chuyển style</button>
+          </div>
+          <input id="style-id" type="hidden" value="">
+          <div class="style-editor">
+            <label for="style-name">Tên style</label>
+            <input id="style-name" type="text" placeholder="Ví dụ: Hoạt hình 3D">
+            <label id="style-content-label" for="style-content">Nội dung style</label>
+            <textarea id="style-content" placeholder="Nhập chính xác nội dung style muốn nối vào prompt..."></textarea>
+            <div id="local-style-fields" hidden>
+              <div class="local-style-column">
+                <label for="local-style-guide">Style chung</label>
+                <textarea id="local-style-guide" placeholder="Ví dụ: Tranh màu nước, làng ven sông, ánh sáng dịu, tông màu ấm…"></textarea>
+              </div>
+              <div class="local-style-column">
+                <div id="local-style-characters"></div>
+                <button type="button" id="add-style-character">+ Thêm nhân vật phụ</button>
+              </div>
+            </div>
+            <div class="style-editor-actions"><button id="save-style" class="primary">Lưu Style mới</button></div>
+          </div>
+        </div>
+        <div class="style-column style-library-column">
+          <div class="style-column-title"><span>STYLE ĐÃ LƯU</span><strong id="style-count">0 style</strong></div>
+          <div id="style-list" class="style-list"><div class="detail">Chưa có style nào.</div></div>
+        </div>
+      </div>
+    </section>
+    <section class="total-image-progress full-width" aria-label="Tiến trình tạo ảnh"><div><span>TỔNG TIẾN TRÌNH TẠO ẢNH</span><div class="image-progress-stats"><strong id="account-image-progress">0/0</strong><span id="image-elapsed-time">Thời gian 00:00:00</span></div></div><div class="total-image-progress-track"><div id="account-image-progress-bar" class="progress-complete"></div><div id="account-image-active-bar" class="progress-active"><span id="account-image-active-label"></span></div></div></section>
+    <section class="panel jobs-panel">
+      <div class="panel-title queue-panel-title">
+        <div><h3>Hàng đợi</h3><p id="progress" role="status">0/0 prompt</p></div>
+        <button id="export-video" class="gold">Xuất Video</button>
+      </div>
+      <textarea id="prompts" hidden aria-hidden="true"></textarea>
+      <div class="queue-toolbar"><button id="load">Tạo Prompt</button><button id="start" class="primary">Bắt đầu tạo ảnh</button><button id="redo-images" type="button" disabled>Tạo lại ảnh</button><button id="load-project">Nạp dự án Prompt</button><button id="stop" class="danger">Dừng job</button></div>
+      <div id="jobs" class="job-grid"><div class="empty-cell">Chưa có prompt trong hàng đợi.</div></div>
+    </section>
+    <section class="panel log-panel">
+      <div class="panel-title"><div><h3>Nhật ký</h3><p>Hoạt động gần nhất của backend</p></div></div><pre id="logs"></pre>
+    </section>
+  </main>
+  <main id="settings-page" class="page">
+    <div class="page-heading"><h2>Cài đặt</h2></div>
+    <section class="panel accounts-panel full-width">
+      <div class="panel-title"><h3>Thiết lập tạo ảnh</h3></div>
+      <div class="scheduler-settings">
+        <label>Số luồng chạy <input id="active-threads" type="number" min="1" max="10" step="1" value="5" title="Từ 1 đến 10 luồng; số luồng thực tế tối đa bằng số account READY"></label>
+        <label>Profile bị khóa <select id="profile-clone"><option value="true">Thử profile tạm khi xác nhận bị khóa</option><option value="false">Dừng để kiểm tra</option></select></label>
+        <label>Model Flow <select id="flow-model"><option value="auto">Tự động</option><option value="nano-banana-2-lite">Nano Banana 2 Lite</option><option value="nano-banana-2">Nano Banana 2</option><option value="nano-banana-pro">Nano Banana Pro</option></select></label>
+        <label>Tỷ lệ ảnh <select id="aspect-ratio"><option value="auto">Tự động</option><option value="16:9">16:9</option><option value="4:3">4:3</option><option value="1:1">1:1</option><option value="3:4">3:4</option><option value="9:16">9:16</option></select></label>
+        <label>Ảnh mỗi prompt <select id="images-per-prompt"><option value="1">1 ảnh</option><option value="2">2 ảnh</option><option value="3">3 ảnh</option><option value="4">4 ảnh</option></select></label>
+        <label>Chế độ trình duyệt <select id="browser-run-mode"><option value="hidden_desktop">Ẩn nền hoàn toàn</option><option value="minimized_taskbar">Thu nhỏ trên Taskbar</option></select></label>
+        <label>Giãn cách Generate (giây) <input id="submit-gap" type="text" inputmode="decimal" value="5" placeholder="5 hoặc 5-8" title="Nhập 5 để chờ ngẫu nhiên 5–8 giây trước khi account tiếp theo nhập prompt. Có thể nhập khoảng riêng từ 5 đến 180 giây."></label>
+        <label>Số luồng xóa logo <select id="logo-cleanup-threads" title="Áp dụng từ lượt tạo ảnh tiếp theo"><option value="1">1 luồng</option><option value="2">2 luồng</option><option value="3">3 luồng</option><option value="4">4 luồng</option><option value="5">5 luồng</option></select></label>
+        <div class="scheduler-actions">
+          <button id="save-settings" class="primary" type="button">Lưu cấu hình</button>
+          <button id="open-logo-region" type="button">Khoanh vùng xóa logo</button>
+          <button id="logo-cleanup" type="button" aria-pressed="false" disabled>Tắt xóa logo</button>
+        </div>
+        <div class="scheduler-footer"><a href="/api/reports/latest" target="_blank" rel="noopener">Báo cáo lượt gần nhất</a><span id="pool-summary" class="detail"></span></div>
+      </div>
+      <div class="panel-title account-list-title"><h3>Tài khoản Flow</h3><div class="account-head-actions"><button id="refresh-all" title="Xóa lỗi và thời gian nghỉ đã lưu, dùng được khi đang tạo ảnh">Refresh All</button><button id="add-account">+ Thêm account</button></div></div>
+      <div id="accounts" class="accounts"></div>
+      <dialog id="logo-dialog" class="logo-dialog" aria-labelledby="logo-dialog-title">
+        <h3 id="logo-dialog-title">Khoanh vùng xóa logo</h3>
+        <label>Tỷ lệ vùng xóa <select id="logo-region-ratio"><option value="16:9">16:9</option><option value="9:16">9:16</option></select></label>
+        <p>Kéo khung sát bốn đầu ngôi sao Gemini. Tool dùng mặt nạ hình ngôi sao để giữ các chi tiết xung quanh.</p>
+        <div id="logo-stage"><img id="logo-sample" alt="Ảnh mẫu để khoanh vùng" draggable="false"><div id="logo-region-box" hidden></div></div>
+        <p id="logo-dialog-status" role="status"></p>
+        <div class="logo-dialog-actions">
+          <label>Tải ảnh lên <input id="logo-upload" type="file" accept="image/*"></label>
+          <button id="save-logo-region" type="button" class="primary" disabled>Lưu vùng</button>
+          <form method="dialog"><button>Đóng</button></form>
+        </div>
+      </dialog>
+    </section>
+  </main>
+  <dialog id="audio-segment-editor" class="audio-segment-editor" aria-labelledby="audio-segment-title">
+    <form id="audio-segment-form">
+      <div class="modal-head">
+        <div><h3 id="audio-segment-title">Sửa đoạn audio</h3><p id="audio-segment-time"></p></div>
+        <button type="button" id="audio-segment-close" class="modal-close" aria-label="Đóng">×</button>
+      </div>
+      <div class="audio-segment-content">
+        <label for="audio-segment-text">Lời đọc</label>
+        <textarea id="audio-segment-text" maxlength="5000" required></textarea>
+      </div>
+      <div id="audio-segment-voice"></div>
+      <p id="audio-segment-status" role="status" hidden></p>
+      <div class="modal-actions">
+        <button type="button" id="audio-segment-cancel">Hủy</button>
+        <button type="submit" id="audio-segment-save" class="primary">Tạo lại đoạn</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="account-editor" class="account-editor">
+    <form method="dialog">
+      <div class="modal-head"><div><span class="section-kicker">FLOW ACCOUNT</span><h3 id="account-editor-title">Thêm account</h3></div><button value="cancel" class="modal-close" aria-label="Đóng">×</button></div>
+      <input id="edit-account-id" type="hidden">
+      <label>Nhãn account<input id="edit-account-label" type="text" maxlength="80" placeholder="Ví dụ: Gmail chính, Account 01"></label>
+      <label>Email Google<input id="edit-account-email" type="email" placeholder="Có thể để trống; tool sẽ tự nhận diện sau đăng nhập"></label>
+      <label>Trình duyệt<select id="edit-account-browser"></select></label>
+      <label>Proxy riêng<input id="edit-account-proxy" type="text" autocomplete="off" spellcheck="false" placeholder="host:port hoặc http://host:port"></label>
+      <label>Username proxy<input id="edit-account-proxy-username" type="text" autocomplete="off" spellcheck="false" placeholder="Để trống nếu proxy không yêu cầu"></label>
+      <label>Password proxy<input id="edit-account-proxy-password" type="password" autocomplete="new-password" spellcheck="false" placeholder="Nhập một lần; để trống khi không thay đổi"></label>
+      <p class="modal-note">Mật khẩu proxy được Windows bảo vệ riêng cho user hiện tại. Sau lần lưu đầu, tool sẽ tự xác thực khi mở Flow và không hiển lại mật khẩu. <span id="clear-account-proxy-status" role="status"></span></p>
+      <div class="modal-actions">
+        <div id="edit-account-proxy-actions" hidden>
+          <button id="clear-account-proxy" type="button">Xóa proxy</button>
+        </div>
+        <button value="cancel">Hủy</button>
+        <button id="save-account-edit" type="button">Lưu</button>
+        <button id="save-account-open" type="button" class="primary">Lưu + Mở đăng nhập</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" role="status"></div>
+  <script src="{{ url_for('static', filename='ui-lifecycle.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v='audio-segment-editor') }}"></script>
+  <script src="{{ url_for('static', filename='logo-region.js', v='logo-toggle') }}"></script>
+  <script src="{{ url_for('static', filename='voice-workflow.js', v='audio-segment-editor') }}"></script>
+</body>
+</html>

@@ -20,5 +20,16 @@ if errorlevel 1 (
   )
 )
 
+python -c "import torch; import sys; sys.exit(torch.version.cuda is None)" >nul 2>nul
+if errorlevel 1 (
+  echo [SETUP] Dang cai PyTorch CUDA cho GPU NVIDIA...
+  python -m pip install -r requirements.txt
+  if errorlevel 1 (
+    echo [ERROR] Khong cai duoc PyTorch CUDA.
+    pause
+    exit /b 1
+  )
+)
+
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run.ps1"
 exit /b %errorlevel%

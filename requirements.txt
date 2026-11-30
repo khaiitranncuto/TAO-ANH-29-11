@@ -3,7 +3,10 @@ pywebview>=6.2,<7
 playwright>=1.40,<2
 numpy>=1.26,<3
 Pillow>=10,<13
-torch>=2.2,<3
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.8.0+cu126; sys_platform == "win32"
+torchaudio==2.8.0+cu126; sys_platform == "win32"
+torch>=2.2,<3; sys_platform != "win32"
 edge-tts>=7.2,<8
 kokoro>=0.9.4,<1
 misaki[zh]==0.9.4
@@ -13,4 +16,4 @@ mojimoji>=0.0.13,<1
 unidic-lite>=1.0.8,<2
 pyopenjtalk-plus>=0.4.1,<1
 espeakng-loader>=0.2,<1
-vieneu>=3.8.5,<4
+vieneu[cuda]>=3.8.5,<4

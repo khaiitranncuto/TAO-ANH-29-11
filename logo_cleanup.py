@@ -41,7 +41,9 @@ def valid_region(region):
 def load_model():
     import torch
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if not torch.cuda.is_available():
+        raise RuntimeError("Xóa logo cần GPU NVIDIA và PyTorch CUDA. Python hiện chưa nhận CUDA.")
+    device = torch.device("cuda")
     custom_model = os.environ.get("LAMA_MODEL")
     checkpoint = Path(custom_model) if custom_model else Path(torch.hub.get_dir()) / "checkpoints" / "big-lama.pt"
     if custom_model and not checkpoint.is_file():

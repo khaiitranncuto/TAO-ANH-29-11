@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import wave
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, files
 
 
@@ -37,7 +38,24 @@ VIENEU = (
 EDGE = {"vi-VN-NamMinhNeural": "Nam Minh", "vi-VN-HoaiMyNeural": "Hoài My"}
 ENGINES = {"edge": "Edge TTS", "kokoro": "Kokoro v1.0", "vieneu": "VieNeu v3 Turbo"}
 KOKORO_REPO = "hexgrad/Kokoro-82M"
-worker_models = threading.local()
+local_voice_lock = threading.RLock()
+
+
+@lru_cache(maxsize=2)
+def local_voice_model(engine):
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("Tạo giọng local cần GPU NVIDIA và PyTorch CUDA. Python hiện chưa nhận CUDA.")
+    if engine == "kokoro":
+        from kokoro import KModel
+
+        model = KModel(repo_id=KOKORO_REPO, config=kokoro_asset("config.json"),
+                       model=kokoro_asset("kokoro-v1_0.pth")).to("cuda").eval()
+        return model, {}
+    from vieneu import Vieneu
+
+    return Vieneu(mode="v3turbo", device="cuda", backend="pytorch")
 
 
 def voice_catalog():
@@ -102,32 +120,29 @@ def offline_audio(text, engine, voice, destination, progress):
     import numpy as np
 
     if engine == "kokoro":
-        from kokoro import KPipeline, KModel
+        from kokoro import KPipeline
 
-        if not hasattr(worker_models, "kokoro"):
-            worker_models.kokoro = KModel(
-                repo_id=KOKORO_REPO, config=kokoro_asset("config.json"), model=kokoro_asset("kokoro-v1_0.pth")).eval()
-            worker_models.pipelines = {}
-        language = voice[0]
-        if language not in worker_models.pipelines:
-            worker_models.pipelines[language] = KPipeline(
-                lang_code=language, repo_id=KOKORO_REPO, model=worker_models.kokoro)
-        pipeline = worker_models.pipelines[language]
+        with local_voice_lock:
+            model, pipelines = local_voice_model(engine)
+            language = voice[0]
+            if language not in pipelines:
+                pipelines[language] = KPipeline(
+                    lang_code=language, repo_id=KOKORO_REPO, model=model)
+            pipeline = pipelines[language]
         voice_path = kokoro_asset(f"voices/{voice}.pt")
         rate = 24000
 
         def speak(line):
-            return [(result.graphemes, result.audio.detach().cpu().numpy()) for result in pipeline(line, voice=voice_path)]
+            with local_voice_lock:
+                return [(result.graphemes, result.audio.detach().cpu().numpy()) for result in pipeline(line, voice=voice_path)]
     else:
-        from vieneu import Vieneu
-
-        if not hasattr(worker_models, "vieneu"):
-            worker_models.vieneu = Vieneu(mode="v3turbo", device="cpu")
-        model = worker_models.vieneu
+        with local_voice_lock:
+            model = local_voice_model(engine)
         rate = 48000
 
         def speak(line):
-            return [(line, model.infer(line, voice=voice))]
+            with local_voice_lock:
+                return [(line, model.infer(line, voice=voice))]
 
     lines = [
         chunk for sentence in re.split(r"(?<=[.!?。！？])\s*|\n+", text) if sentence.strip()

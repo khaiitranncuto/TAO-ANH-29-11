@@ -18,12 +18,13 @@ CloseApplications=yes
 SetupMutex=ToolV1RingSetup
 
 [Files]
+Source: "assets\app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dist\TOOL-V1-RING\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "build\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]
-Name: "{autodesktop}\TOOL V1 RING"; Filename: "{app}\TOOL-V1-RING.exe"
-Name: "{group}\TOOL V1 RING"; Filename: "{app}\TOOL-V1-RING.exe"
+Name: "{autodesktop}\TOOL V1 RING"; Filename: "{app}\TOOL-V1-RING.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"; AppUserModelID: "Khai.ToolV1Ring.Desktop"
+Name: "{group}\TOOL V1 RING"; Filename: "{app}\TOOL-V1-RING.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"; AppUserModelID: "Khai.ToolV1Ring.Desktop"
 
 [Run]
 Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Preparing Microsoft WebView2..."; Check: NeedsWebView

@@ -5,6 +5,9 @@
  let refreshVersion=0, appliedRefreshVersion=0, favoritesSaving=false, settingsQueue=Promise.resolve();
  let catalogKey='', queueKey='', languageIndex=null, queueSaves=0;
  let segmentEdit=null, segmentVoiceKey='', segmentSaving=false;
+ let automaticStarting=false;
+ let automaticStopPending=false;
+ let manualVoiceInput=null;
 
  function settings(payload){
   const save=settingsQueue.then(()=>post('/api/voice/settings',payload));
@@ -94,24 +97,48 @@
   const name=voice?`${voice.name} · ${voice.engine}`:(voiceId||workflow.voice);
   const current=voiceId?name:`Mặc định · ${name}`;
   if(disabled)return `<div class="voice-job-field">Giọng đọc<output class="voice-job-value">${esc(current)}</output></div>`;
+  const languages=[...groups.keys()];
+  const activeIndex=Math.max(0,languages.indexOf(voice?.language));
   const choice=(id,label)=>`<button type="button" class="voice-job-choice" data-job-voice="${attr(id)}" aria-pressed="${id===voiceId}">${esc(label)}</button>`;
   return `<div class="voice-job-field"><span>Giọng đọc</span>
     <details class="voice-job-picker" data-job-id="${attr(job.id)}">
      <summary aria-label="Giọng đọc · ${attr(current)}">${esc(current)}</summary>
      <div class="voice-job-options">
       ${choice('',`Mặc định · ${voices.find(row=>row.id===workflow.voice)?.name??workflow.voice}`)}
-      ${Array.from(groups,([language,group])=>`<div class="voice-job-language" role="group" aria-label="${attr(language)}">
-       <strong>${esc(language)}</strong>
-       ${group.map(row=>`<div class="voice-job-option">
-        ${choice(row.id,`${row.name} · ${row.engine}`)}${favoriteButton(row,favorites.has(row.id))}
+      <div class="voice-job-languages" role="group" aria-label="Ngôn ngữ giọng đọc">
+       ${languages.map((language,index)=>`<button type="button" data-job-language="${index}" aria-pressed="${index===activeIndex}">${esc(language)}</button>`).join('')}
+      </div>
+      <div class="voice-job-language-list">
+       ${Array.from(groups,([language,group],index)=>`<div class="voice-job-language" role="group" aria-label="${attr(language)}" ${index===activeIndex?'':'hidden'}>
+        ${group.map(row=>`<div class="voice-job-option">
+         ${choice(row.id,`${row.name} · ${row.engine}`)}${favoriteButton(row,favorites.has(row.id))}
+        </div>`).join('')}
        </div>`).join('')}
-      </div>`).join('')}
+      </div>
      </div>
     </details></div>`;
  }
 
- function jobControls(job,styles,locked,groups,favorites){
-  const disabled=locked||job.stage!=='waiting'||Boolean(job.options);
+ function selectJobLanguage(picker,index){
+  picker.querySelectorAll('[data-job-language]').forEach((tab,position)=>tab.setAttribute('aria-pressed',position===index));
+  picker.querySelectorAll('.voice-job-language').forEach((group,position)=>{group.hidden=position!==index});
+  picker.querySelector('.voice-job-language-list').scrollTop=0;
+ }
+
+ function jobPickerView(picker){
+  return {
+   language:picker.querySelector('[data-job-language][aria-pressed="true"]')?.dataset.jobLanguage,
+   scroll:picker.querySelector('.voice-job-language-list').scrollTop
+  };
+ }
+
+ function restoreJobPickerView(picker,view){
+  if(view.language!==undefined)selectJobLanguage(picker,Number(view.language));
+  picker.querySelector('.voice-job-language-list').scrollTop=view.scroll;
+ }
+
+ function jobControls(job,styles,groups,favorites){
+  const disabled=job.busy||job.stage!=='waiting'||Boolean(job.options);
   const voiceId=job.options?.voice??job.voice_id??'';
   const styleId=job.options?(job.options.style?.id??0):(job.style_id??'');
   const option=(value,label,selected)=>`<option value="${attr(String(value))}" ${String(value)===String(selected)?'selected':''}>${esc(label)}</option>`;
@@ -127,6 +154,20 @@
    </div>`;
  }
 
+ function jobOutputControls(job){
+  const output=job.project_root||job.options?.output||job.project_parent||'Downloads / TOOL V1 RING';
+  const effects=job.video_effects??job.options?.video_effects??{};
+  const enabled=effects.enabled!==false&&['zoom','entrance'].some(key=>effects[key]&&effects[key]!=='none');
+  const editable=!job.busy&&job.stage!=='done';
+  const canPick=editable&&!job.project_root;
+  return `<div class="queue-output">
+   <span class="queue-output-path" title="${attr(output)}">Xuất vào ${esc(output)}</span>
+   <button type="button" data-job-effects="${attr(job.id)}" aria-haspopup="dialog" ${editable?'':'disabled'}>Hiệu ứng · ${enabled?'Bật':'Tắt'}</button>
+   <button type="button" data-job-output="${attr(job.id)}" ${canPick?'':'disabled'}>Chọn thư mục xuất</button>
+   ${canPick&&(job.project_parent||job.options?.output)?`<button type="button" data-job-output-clear="${attr(job.id)}">Dùng Downloads</button>`:''}
+  </div>`;
+ }
+
  function renderSegmentVoice(groups,favorites){
   if(!segmentEdit)return;
   const key=JSON.stringify([segmentEdit.id,segmentEdit.voice,workflow.voice,workflow.favorites,voices.length]);
@@ -135,13 +176,13 @@
   const field=$('#audio-segment-voice');
   const previous=field.querySelector('details');
   const open=Boolean(previous?.open);
-  const scroll=previous?.querySelector('.voice-job-options').scrollTop??0;
+  const view=open?jobPickerView(previous):null;
   const focus=document.activeElement;
   const hadFocus=field.contains(focus);
   field.innerHTML=jobVoicePicker(segmentEdit,segmentEdit.voice,false,groups,favorites);
   const picker=field.querySelector('details');
   picker.open=open;
-  picker.querySelector('.voice-job-options').scrollTop=scroll;
+  if(view)restoreJobPickerView(picker,view);
   if(hadFocus){
    const star=Array.from(picker.querySelectorAll('[data-favorite]')).find(button=>button.dataset.favorite===focus.dataset.favorite);
    (star&&open?star:picker.querySelector('summary')).focus();
@@ -155,27 +196,70 @@
   status.classList.toggle('is-error',error);
  }
 
+ function automaticStageProgress(job){
+  if(job.stage==='waiting'||job.stage==='voice')return {percent:job.progress,detail:`${job.progress}%`};
+  if(job.stage==='video')return {percent:job.export_progress,detail:`${job.export_progress??0}%`};
+  const count={
+   split:{done:audioState.progress,total:audioState.total,label:'đoạn audio'},
+   prompt:{...job.prompt_progress,label:'prompt'},
+   image:{...job.image_progress,label:'prompt có ảnh'}
+  }[job.stage];
+  if(!count?.total)return {percent:0,detail:''};
+  return {percent:count.done/count.total*100,detail:`${count.done}/${count.total} ${count.label}`};
+ }
+
  function render(){
   const manual=workflow.jobs.filter(job=>!job.automatic);
   const queued=workflow.jobs.filter(job=>job.automatic);
-  const current=manual.find(job=>job.id===selectedManual)??manual.at(-1);
+  const nextAutomatic=queued.find(job=>job.stage!=='done');
+  const automatic=nextAutomatic&&(workflow.automatic_running||nextAutomatic.options||nextAutomatic.error)?nextAutomatic:null;
+  const current=automatic?null:manual.find(job=>job.id===selectedManual)??manual.at(-1);
+  showAutomaticAudioInputs(automatic);
+  const stageProgress=automatic?automaticStageProgress(automatic):null;
+  const automaticVoice=voices.find(voice=>voice.id===automatic?.options?.voice);
+  const voiceInput=$('#voice-txt');
+  if(automatic){
+   manualVoiceInput??=voiceInput.value;
+   voiceInput.value=automatic.txt_path??'';
+  }else if(manualVoiceInput!==null){
+   voiceInput.value=manualVoiceInput;
+   manualVoiceInput=null;
+  }
+  $('#voice-pick').disabled=Boolean(automatic);
+  $('#voice-manual-jobs').hidden=Boolean(automatic);
   transfer=current?.transfer_ready?current:null;
-  const restored=queued.some(job=>job.stage!=='done'&&job.options);
+  const restored=queued.some(job=>job.stage!=='done'&&(job.options||job.error));
   const waiting=queued.some(job=>job.stage!=='done');
   const locked=workflow.automatic_running||queued.some(job=>job.busy);
   const activeVoice=voices.find(voice=>voice.id===workflow.voice);
   $('#voice-selected').textContent=activeVoice?`${activeVoice.name} · ${activeVoice.engine}`:'Chưa chọn giọng';
   const deferred=manual.some(job=>job.stage!=='done'&&!job.busy&&(job.error||!workflow.manual_running));
-  $('#voice-quick').disabled=locked||!waiting||restored||queueSaves>0;
-  $('#voice-continue').disabled=locked||!restored||queueSaves>0;
-  $('#voice-queue-add').disabled=locked;
-  $('#voice-manual-continue').disabled=!deferred;
-  $('#voice-create').disabled=!$('#voice-txt').value||!activeVoice;
-  $('#voice-transfer').disabled=!transfer;
-  $('#voice-progress').value=current?.progress??0;
+  $('#voice-quick').disabled=automaticStarting||locked||!waiting||restored||queueSaves>0;
+  $('#voice-continue').disabled=automaticStarting||locked||!restored||queueSaves>0;
+  const stopping=automaticStopPending||workflow.automatic_stopping;
+  $('#voice-stop').disabled=stopping||!workflow.automatic_running;
+  $('#voice-stop').textContent=stopping?'Đang dừng…':'Dừng';
+  $('#voice-manual-continue').disabled=Boolean(automatic)||!deferred;
+  $('#voice-create').disabled=Boolean(automatic)||!voiceInput.value||!activeVoice;
+  $('#voice-transfer').disabled=!transfer||Boolean(automatic);
+  showPercent('voice-progress',current?.progress);
+  $('#voice-progress').parentElement.hidden=Boolean(automatic);
+  $('#voice-status').hidden=Boolean(automatic&&!current);
   $('#voice-status').textContent=current
    ?`${current.name} · ${current.error||stageLabels[current.stage]} · ${current.progress}%`
    :'Chưa tạo giọng';
+  $('#voice-automatic').hidden=!automatic;
+  if(automatic){
+   const progress=$('#voice-automatic-progress');
+   showPercent('voice-automatic-progress',stageProgress.percent);
+   progress.setAttribute('aria-label',`Tiến độ ${stageLabels[automatic.stage]}`);
+   const stage=automatic.error||stageLabels[automatic.stage];
+   const detail=stopping?`Đang dừng · ${stage}`:automatic.error?stage:locked?`Đang chạy · ${stage}`:`Tạm dừng · ${stage}`;
+   const message=['Tạo nhanh',automatic.name,automaticVoice?.name,automaticVoice?.engine,detail,stageProgress.detail]
+    .filter(Boolean).join(' · ');
+   const status=$('#voice-automatic-status');
+   if(status.textContent!==message)status.textContent=message;
+  }
   $('#voice-queue-settings').textContent=activeVoice
    ?`Giọng đang chọn: ${activeVoice.name} · ${activeVoice.engine} · ${workflow.threads} luồng`:'';
   $('#voice-output').value=workflow.audio_output??'';
@@ -184,17 +268,20 @@
   const styles=workflow.styles??[];
   const favorites=new Set(workflow.favorites);
   const groups=groupVoices(favorites);
-  const key=JSON.stringify([workflow.jobs,locked,current?.id,workflow.voice,workflow.selected_style_id,styles,voices.length,workflow.favorites]);
+  const key=JSON.stringify([workflow.jobs,locked,current?.id,stageProgress?.detail,workflow.voice,workflow.selected_style_id,styles,voices.length,workflow.favorites]);
   if(!queueSaves&&key!==queueKey){
    queueKey=key;
    const queue=$('#voice-queue');
    const openPickers=new Map(Array.from(queue.querySelectorAll('.voice-job-picker[open]'),picker=>[
-    picker.dataset.jobId,picker.querySelector('.voice-job-options').scrollTop
+    picker.dataset.jobId,jobPickerView(picker)
    ]));
    const focused=document.activeElement.closest('.voice-job-picker');
    const focusedId=focused?.dataset.jobId;
    const focusedFavorite=document.activeElement.dataset.favorite;
-   queue.innerHTML=queued.map(job=>`<li class="voice-queue-card">
+   queue.innerHTML=queued.map(job=>{
+    const paused=!locked&&job.options&&job.stage!=='done';
+    const statusClass=job.error?'is-error':job.stage==='done'?'is-done':job.busy?'is-running':paused?'is-paused':'is-waiting';
+    return `<li class="voice-queue-card ${statusClass}">
     <header class="voice-queue-head">
      <div class="voice-queue-file">
       <span class="voice-queue-file-icon" aria-hidden="true"></span>
@@ -207,17 +294,19 @@
       ${!locked?`<button type="button" class="voice-queue-remove" data-remove="${job.id}">Bỏ khỏi hàng chờ</button>`:''}
      </div>
     </header>
-    <div class="voice-queue-status ${job.error?'is-error':job.stage==='done'?'is-done':job.busy?'is-running':''}">
-     ${esc(job.error||(!job.busy&&job.stage==='image'?'Chờ đến lượt tạo ảnh':stageLabels[job.stage]))}${job.stage==='voice'?` · ${job.progress}%`:''}
+    <div class="voice-queue-status">
+     ${esc(job.error||(paused?`Tạm dừng · ${stageLabels[job.stage]} · Bấm Tiếp tục`:job.busy?`Đang chạy · ${stageLabels[job.stage]}`:stageLabels[job.stage]))}${job===automatic&&!job.error&&stageProgress.detail?` · ${esc(stageProgress.detail)}`:''}
     </div>
     ${job.video?`<small class="voice-queue-video">${esc(job.video)}</small>`:''}
-    ${jobControls(job,styles,locked,groups,favorites)}
-   </li>`).join('');
+    ${jobControls(job,styles,groups,favorites)}
+    ${jobOutputControls(job)}
+   </li>`;
+   }).join('');
    for(const picker of queue.querySelectorAll('.voice-job-picker')){
     const id=picker.dataset.jobId;
     if(openPickers.has(id)){
      picker.open=true;
-     picker.querySelector('.voice-job-options').scrollTop=openPickers.get(id);
+     restoreJobPickerView(picker,openPickers.get(id));
     }
     if(id===focusedId){
      const star=Array.from(picker.querySelectorAll('[data-favorite]')).find(button=>button.dataset.favorite===focusedFavorite);
@@ -255,11 +344,20 @@
 
  async function start(automatic, paths){
   const threads=Number($('#voice-threads').value);
+  if(automatic&&pendingSchedulerSettings)await persistSchedulerSettings();
   await settings({threads});
   await post('/api/voice/start',{
-   automatic,paths,project_parent:$('#project-parent').value,
+   automatic,paths,project_parent:automatic?undefined:$('#project-parent').value,
    max_words:Number($('#max-words').value),limit_enabled:$('#limit-enabled').checked
   });
+ }
+
+ async function startAutomatic(button){
+  if(automaticStarting)return;
+  automaticStarting=true;
+  render();
+  try{await action(button,()=>start(true))}
+  finally{automaticStarting=false;render()}
  }
 
  $('#voice-pick').onclick=event=>action(event.currentTarget,async()=>{
@@ -279,8 +377,15 @@
   const {paths}=await choose('txt-list');
   if(paths.length)await post('/api/voice/queue',{automatic:true,paths});
  });
- $('#voice-quick').onclick=event=>action(event.currentTarget,()=>start(true));
- $('#voice-continue').onclick=event=>action(event.currentTarget,()=>start(true));
+ $('#voice-quick').onclick=event=>startAutomatic(event.currentTarget);
+ $('#voice-continue').onclick=event=>startAutomatic(event.currentTarget);
+ $('#voice-stop').onclick=async event=>{
+  automaticStopPending=true;
+  const button=event.currentTarget;
+  render();
+  try{await action(button,()=>post('/api/voice/stop',{}))}
+  finally{automaticStopPending=false;render()}
+ };
  $('#voice-manual-continue').onclick=event=>action(event.currentTarget,()=>start(false));
  $('#voice-create').onclick=event=>action(event.currentTarget,async()=>{
   await start(false,[$('#voice-txt').value]);
@@ -289,6 +394,15 @@
  $('#voice-queue').onclick=event=>{
   const button=event.target.closest('button');
   if(!button)return;
+  if(button.dataset.jobEffects){
+   const job=workflow.jobs.find(item=>item.id===button.dataset.jobEffects);
+   if(job)openVideoEffects(job.video_effects??job.options?.video_effects??{},
+    effects=>saveJobSetting(button,job.id,'video_effects',effects));
+   return;
+  }
+  if(button.dataset.jobOutput)return pickJobOutput(button);
+  if(button.dataset.jobOutputClear)return saveJobSetting(button,button.dataset.jobOutputClear,'project_parent',null);
+  if(button.hasAttribute('data-job-language'))return selectJobLanguage(button.closest('.voice-job-picker'),Number(button.dataset.jobLanguage));
   if(button.dataset.favorite)return toggleFavorite(button.dataset.favorite);
   if(button.hasAttribute('data-job-voice')){
    const picker=button.closest('.voice-job-picker');
@@ -302,6 +416,20 @@
   if(button?.dataset.remove)action(button,()=>api(`/api/voice/queue/${button.dataset.remove}`,{method:'DELETE'}));
   if(button?.dataset.move)action(button,()=>post(`/api/voice/queue/${button.dataset.id}/move`,{direction:Number(button.dataset.move)}));
  };
+ async function pickJobOutput(button){
+  queueSaves++;
+  button.disabled=true;
+  render();
+  try{
+   const {path}=await api('/api/picker/folder');
+   if(path)await saveJobSetting(button,button.dataset.jobOutput,'project_parent',path);
+  }catch(error){toast(error.message)}
+  finally{
+   queueSaves--;
+   button.disabled=false;
+   render();
+  }
+ }
  async function saveJobSetting(control,id,field,value){
   queueSaves++;
   control.disabled=true;
@@ -309,7 +437,8 @@
   try{
    await api(`/api/voice/queue/${id}`,{method:'PATCH',body:JSON.stringify({[field]:value})});
    await refreshVoice();
-  }catch(error){toast(error.message)}
+   return true;
+  }catch(error){toast(error.message);return false}
   finally{
    queueSaves--;
    control.disabled=false;
@@ -339,6 +468,7 @@
  };
  $('#audio-segment-voice').onclick=event=>{
   const button=event.target.closest('button');
+  if(button?.hasAttribute('data-job-language'))return selectJobLanguage(button.closest('.voice-job-picker'),Number(button.dataset.jobLanguage));
   if(!button||segmentSaving)return;
   if(button.dataset.favorite)return toggleFavorite(button.dataset.favorite);
   if(button.hasAttribute('data-job-voice')){
@@ -388,17 +518,9 @@
   if(button){selectedManual=button.dataset.manual;render()}
  };
  $('#voice-transfer').onclick=()=>{
-  if(!transfer)return;
-  $('#audio-txt').value=transfer.txt_path;
-  $('#audio-srt').value=transfer.srt_path;
-  $('#audio-media').value=transfer.media_path;
-  const root=transfer.project_root;
-  const separator=Math.max(root.lastIndexOf('/'),root.lastIndexOf('\\'));
-  $('#project-name').value=root.slice(separator+1);
-  $('#project-parent').value=root.slice(0,separator+1);
-  $('#audio-voice-job-id').value=transfer.id;
+  if(!transfer||automaticAudioJob)return;
+  fillAudioInputs(transfer,transfer.id);
   saveAudioOptions();
-  updateProjectPreview();
   $('#start-audio').scrollIntoView({block:'nearest'});
  };
  $('#voice-languages').onclick=event=>{

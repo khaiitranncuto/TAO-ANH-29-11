@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{ app_name }}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='audio-segment-editor') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='per-txt-output') }}">
 </head>
 <body data-ui-tab="{{ ui_tab_id }}">
   <header class="app-header">
@@ -25,6 +25,7 @@
         <button id="voice-queue-add" type="button">Thêm file TXT</button>
         <button id="voice-quick" class="primary" type="button" disabled>Tạo nhanh</button>
         <button id="voice-continue" type="button" disabled>Tiếp tục</button>
+        <button id="voice-stop" class="danger" type="button" disabled>Dừng</button>
       </div>
       <p id="voice-queue-settings"></p>
       <ol id="voice-queue" class="voice-queue"></ol>
@@ -64,15 +65,19 @@
         <button id="voice-create" class="primary" type="button" disabled>Tạo giọng</button>
         <button id="voice-manual-continue" type="button" disabled>Tiếp tục</button>
       </div>
-      <progress id="voice-progress" max="100" value="0" aria-label="Tiến độ tạo giọng"></progress>
+      <div class="meter"><progress id="voice-progress" max="100" value="0" aria-label="Tiến độ tạo giọng"></progress><span class="meter-value" aria-hidden="true">0%</span></div>
       <p id="voice-status" role="status">Chưa tạo giọng</p>
+      <div id="voice-automatic" hidden>
+        <div class="meter"><progress id="voice-automatic-progress" max="100" value="0" aria-label="Tiến độ tạo giọng của Tạo nhanh"></progress><span class="meter-value" aria-hidden="true">0%</span></div>
+        <p id="voice-automatic-status" role="status"></p>
+      </div>
       <ul id="voice-manual-jobs" class="voice-queue"></ul>
     </section>
     <div class="page-heading"><div><h2>Tách audio</h2><p>Tách audio theo mốc SRT, ghép đoạn theo giới hạn từ và xuất MP3 tự động.</p></div><span id="audio-running-badge" class="state-badge">SẴN SÀNG</span></div>
 
     <section class="panel full-width">
-      <div class="panel-title"><div><h3>Đầu vào và đầu ra</h3><p>Chọn ba file nguồn trên máy tính</p></div></div>
-      <div class="file-grid">
+      <div class="panel-title"><div><h3>Đầu vào và đầu ra</h3><p id="audio-source-description">Chọn ba file nguồn trên máy tính</p></div></div>
+      <div class="file-grid" id="audio-source-fields">
         <input id="audio-voice-job-id" type="hidden">
         <label for="audio-txt">File TXT nội dung</label><input id="audio-txt" type="text" placeholder="Chọn file nội dung .txt" readonly><button class="pick-file" data-kind="txt" data-target="audio-txt">Chọn</button>
         <label for="audio-srt">File SRT mốc thời gian</label><input id="audio-srt" type="text" placeholder="Chọn file phụ đề .srt" readonly><button class="pick-file" data-kind="srt" data-target="audio-srt">Chọn</button>
@@ -95,7 +100,7 @@
     <section class="panel full-width action-panel">
       <div><span class="section-kicker">XỬ LÝ</span><h3>Tạo audio</h3><p id="audio-status">Trạng thái: Chờ tách audio</p></div>
       <div class="audio-actions"><button id="start-audio" class="primary">Tách audio</button><button id="stop-audio" class="danger">Dừng</button><button id="open-audio-folder">Mở thư mục</button></div>
-      <div class="progress-track"><div id="audio-progress-bar"></div></div>
+      <div class="meter"><div id="audio-meter" class="progress-track" role="progressbar" aria-label="Tiến độ tách audio" aria-valuenow="0"><div id="audio-progress-bar"></div></div><span class="meter-value" aria-hidden="true">0%</span></div>
       <div id="audio-warning" class="warning" hidden></div>
     </section>
 
@@ -140,12 +145,16 @@
         </div>
       </div>
     </section>
-    <section class="total-image-progress full-width" aria-label="Tiến trình tạo ảnh"><div><span>TỔNG TIẾN TRÌNH TẠO ẢNH</span><div class="image-progress-stats"><strong id="account-image-progress">0/0</strong><span id="image-elapsed-time">Thời gian 00:00:00</span></div></div><div class="total-image-progress-track"><div id="account-image-progress-bar" class="progress-complete"></div><div id="account-image-active-bar" class="progress-active"><span id="account-image-active-label"></span></div></div></section>
+    <section class="total-image-progress full-width" aria-label="Tiến trình tạo ảnh"><div><span>TỔNG TIẾN TRÌNH TẠO ẢNH</span><div class="image-progress-stats"><strong id="account-image-progress">0/0</strong><span id="image-elapsed-time">Thời gian 00:00:00</span></div></div><div class="meter"><div id="image-meter" class="total-image-progress-track" role="progressbar" aria-label="Ảnh đã hoàn thành" aria-valuenow="0"><div id="account-image-progress-bar" class="progress-complete"></div><div id="account-image-active-bar" class="progress-active" aria-hidden="true"></div></div><span class="meter-value" aria-hidden="true">0%</span></div><p id="account-image-active-label" class="image-active-label"></p></section>
     <section class="panel jobs-panel">
       <div class="panel-title queue-panel-title">
         <div><h3>Hàng đợi</h3><p id="progress" role="status">0/0 prompt</p></div>
-        <button id="export-video" class="gold">Xuất Video</button>
+        <div class="video-export-actions">
+          <button class="open-video-effects" type="button" aria-haspopup="dialog">Hiệu ứng</button>
+          <button id="export-video" class="gold">Xuất Video</button>
+        </div>
       </div>
+      <div class="meter video-meter" hidden><progress id="video-meter" max="100" value="0" aria-label="Tiến độ xuất video"></progress><span class="meter-value" aria-hidden="true">0%</span></div>
       <textarea id="prompts" hidden aria-hidden="true"></textarea>
       <div class="queue-toolbar"><button id="load">Tạo Prompt</button><button id="start" class="primary">Bắt đầu tạo ảnh</button><button id="redo-images" type="button" disabled>Tạo lại ảnh</button><button id="load-project">Nạp dự án Prompt</button><button id="stop" class="danger">Dừng job</button></div>
       <div id="jobs" class="job-grid"><div class="empty-cell">Chưa có prompt trong hàng đợi.</div></div>
@@ -190,6 +199,23 @@
       </dialog>
     </section>
   </main>
+  <dialog id="video-effects-dialog" class="video-effects-dialog" aria-labelledby="video-effects-title">
+    <form method="dialog">
+      <h3 id="video-effects-title">Hiệu ứng video</h3>
+      <label class="video-effects-toggle"><input id="video-effects-enabled" type="checkbox"> Bật toàn bộ hiệu ứng</label>
+      <fieldset id="video-effects" class="video-effects" aria-label="Cài đặt Zoom và hiệu ứng vào ảnh" disabled>
+        <div class="video-effect">
+          <label>Zoom<select id="video-zoom"><option value="none">Tắt</option><option value="in">Zoom vào</option><option value="out">Zoom ra</option></select></label>
+          <label>Thời lượng zoom (giây)<input id="video-zoom-seconds" type="number" min="0.1" max="60" step="0.1" value="3" required disabled></label>
+        </div>
+        <div class="video-effect">
+          <label>Hiệu ứng vào ảnh<select id="video-entrance"><option value="none">Tắt</option><option value="blur">Mờ → nét</option><option value="fade">Hiện dần từ đen</option></select></label>
+          <label>Thời lượng vào ảnh (giây)<input id="video-entrance-seconds" type="number" min="0.1" max="60" step="0.1" value="0.5" required disabled></label>
+        </div>
+      </fieldset>
+      <div class="video-effects-actions"><button type="button" id="video-effects-cancel">Hủy</button><button class="primary">Lưu</button></div>
+    </form>
+  </dialog>
   <dialog id="audio-segment-editor" class="audio-segment-editor" aria-labelledby="audio-segment-title">
     <form id="audio-segment-form">
       <div class="modal-head">
@@ -231,8 +257,8 @@
   </dialog>
   <div id="toast" role="status"></div>
   <script src="{{ url_for('static', filename='ui-lifecycle.js') }}"></script>
-  <script src="{{ url_for('static', filename='app.js', v='audio-segment-editor') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v='per-txt-output') }}"></script>
   <script src="{{ url_for('static', filename='logo-region.js', v='logo-toggle') }}"></script>
-  <script src="{{ url_for('static', filename='voice-workflow.js', v='audio-segment-editor') }}"></script>
+  <script src="{{ url_for('static', filename='voice-workflow.js', v='per-txt-output') }}"></script>
 </body>
 </html>

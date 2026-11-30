@@ -30,7 +30,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request, send_from_directory
+from flask import Flask, has_request_context, jsonify, render_template, request, send_from_directory
 from logo_cleanup import FLOW_LOGO_RATIOS, FLOW_LOGO_REGIONS, clean_image_bytes, valid_region
 from audio_workflow import AudioWorkflow, read_voice_text
 from voice_synthesis import voice_catalog
@@ -119,6 +119,8 @@ batch_active_accounts: set[int] = set()
 batch_available_accounts: set[int] = set()
 batch_account_pool: queue.Queue | None = None
 ACCOUNT_ROTATION_COOLDOWN_SECONDS = 60
+PROFILE_CLEANUP_RETRY_SECONDS = 5
+PROFILE_CLEANUP_TIMEOUT_SECONDS = 120
 MAX_BATCH_TECHNICAL_FAILURES = 2
 batch_timing: dict[str, float] = {"started_at": 0.0, "finished_at": 0.0}
 generate_dispatch_lock = threading.Lock()
@@ -142,6 +144,7 @@ audio_state: dict[str, Any] = {
     "project_root": "",
     "warning": "",
 }
+automatic_audio_state: dict[str, Any] = {}
 project_state: dict[str, Any] = {
     "loaded": False,
     "name": "",
@@ -3752,6 +3755,11 @@ def sync_jobs_to_project() -> None:
             item["redo_pending"] = True
         else:
             item.pop("redo_pending", None)
+        pending_logo = job.get("logo_sources")
+        if pending_logo:
+            item["logo_sources"] = [Path(value).relative_to(root).as_posix() for value in pending_logo]
+        else:
+            item.pop("logo_sources", None)
         result_values = [str(value) for value in job.get("results", []) if str(value)]
         if not result_values and job.get("result"):
             result_values = [str(job["result"])]
@@ -3768,8 +3776,22 @@ def sync_jobs_to_project() -> None:
 
 
 logo_worker: ThreadPoolExecutor | None = None
+logo_workers_active = 0
+logo_worker_limit = 0
 logo_finalizer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lama-finish")
 logo_output = threading.local()
+
+
+def replace_image_bytes(destination: Path, data: bytes) -> None:
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def persist_image_bytes(image_data: bytes, job_id: int, output_index: int = 1, output_count: int = 1) -> str:
@@ -3783,27 +3805,29 @@ def persist_image_bytes(image_data: bytes, job_id: int, output_index: int = 1, o
             name = f"{Path(name).stem}_redo_{uuid.uuid4().hex}.png"
         path = image_dir / name
         if image_data.startswith(b"\x89PNG\r\n\x1a\n"):
-            path.write_bytes(image_data)
+            replace_image_bytes(path, image_data)
         else:
             ffmpeg = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
             if not ffmpeg:
                 raise FileNotFoundError("Không tìm thấy FFmpeg để chuyển ảnh kết quả sang PNG")
-            with tempfile.TemporaryDirectory(prefix="flow_image_") as temp_dir:
+            with tempfile.TemporaryDirectory(prefix="flow_image_", dir=image_dir) as temp_dir:
                 source = Path(temp_dir) / "source_image"
+                converted_path = Path(temp_dir) / "result.png"
                 source.write_bytes(image_data)
                 converted = subprocess.run(
-                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), str(path)],
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), str(converted_path)],
                     capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if converted.returncode != 0:
                     raise RuntimeError((converted.stderr or "Không chuyển được ảnh sang PNG").strip())
+                converted_path.replace(path)
         return str(path)
     image_dir = getattr(logo_output, "directory", None) or RESULT_DIR
     image_dir.mkdir(parents=True, exist_ok=True)
     suffix = ".jpg" if image_data.startswith(b"\xff\xd8\xff") else ".png"
     index_token = "" if output_count == 1 else f"_{output_index:02d}"
     path = image_dir / f"prompt_{job_id}{index_token}_{int(time.time())}{suffix}"
-    path.write_bytes(image_data)
+    replace_image_bytes(path, image_data)
     return str(path)
 
 
@@ -3811,23 +3835,19 @@ def finish_logo_cleanup(job, sources, output_dir, cleanup):
     cleaned = 0
     skipped = 0
     try:
-        for source, future in zip(sources, cleanup):
-            if future is None:
-                continue
-            image_data = future.result()
-            if image_data is None:
-                skipped += 1
-            else:
-                Path(source).write_bytes(image_data)
-                cleaned += 1
         results = []
-        for source in map(Path, sources):
+        for source, future in zip(map(Path, sources), cleanup):
+            image_data = future.result() if future is not None else None
+            if image_data is None and future is not None:
+                skipped += 1
+            elif image_data is not None:
+                cleaned += 1
             destination = output_dir / source.name
-            source.replace(destination)
+            replace_image_bytes(destination, source.read_bytes() if image_data is None else image_data)
             results.append(str(destination))
     except Exception as exc:
         with lock:
-            job.update(status="FAILED", detail=f"LaMa xử lý lỗi: {exc}")
+            job.update(status="PROCESSING", detail=f"Ảnh đã lưu · Xóa logo lỗi: {exc}")
             sync_jobs_to_project()
         add_log(f"Prompt {job['id']}: LaMa xử lý lỗi: {exc}")
         return
@@ -3837,7 +3857,15 @@ def finish_logo_cleanup(job, sources, output_dir, cleanup):
             detail += f" · Giữ nguyên {skipped} ảnh chưa có vùng xóa phù hợp"
         job.update(status="DONE", redo_pending=False, detail=detail,
                    result=results[0], results=results)
+        job.pop("logo_sources", None)
         sync_jobs_to_project()
+    for source in map(Path, sources):
+        if source == output_dir / source.name:
+            continue
+        try:
+            source.unlink(missing_ok=True)
+        except OSError as exc:
+            add_log(f"Không dọn được ảnh tạm {source.name}: {exc}")
 
 
 def persist_result_image(
@@ -3845,6 +3873,17 @@ def persist_result_image(
     output_index: int = 1, output_count: int = 1,
 ) -> str:
     return persist_result_images(account, [candidate], job_id, output_count, output_index)[0]
+
+
+def run_logo_cleanup(image_data, regions, jpeg):
+    global logo_workers_active
+    with lock:
+        logo_workers_active += 1
+    try:
+        return clean_image_bytes(image_data, regions, jpeg)
+    finally:
+        with lock:
+            logo_workers_active -= 1
 
 
 def queue_logo_cleanup(image_data, output_dir):
@@ -3855,7 +3894,33 @@ def queue_logo_cleanup(image_data, output_dir):
             return None
         regions = dict(scheduler.get("logo_regions", {}))
     jpeg = output_dir == RESULT_DIR and image_data.startswith(b"\xff\xd8\xff")
-    return worker.submit(clean_image_bytes, image_data, regions, jpeg)
+    return worker.submit(run_logo_cleanup, image_data, regions, jpeg)
+
+
+def resume_logo_jobs(pending, generate_remaining):
+    output_dir = result_output_directory()
+    scheduler = config["scheduler"]
+    regions = dict(scheduler.get("logo_regions", {}))
+    try:
+        with ThreadPoolExecutor(max_workers=scheduler.get("logo_cleanup_threads", 1), thread_name_prefix="lama") as executor:
+            for job in pending:
+                if stop_event.is_set():
+                    break
+                sources = job["logo_sources"]
+                try:
+                    cleanup = [executor.submit(run_logo_cleanup, Path(source).read_bytes(), regions,
+                                               Path(source).suffix.lower() in {".jpg", ".jpeg"})
+                               if Path(source).parent != output_dir else None for source in sources]
+                except OSError as exc:
+                    with lock:
+                        job["detail"] = f"Không đọc được ảnh đang chờ xóa logo: {exc}"
+                    continue
+                finish_logo_cleanup(job, sources, output_dir, cleanup)
+        if generate_remaining and not stop_event.is_set():
+            run_batch()
+    finally:
+        with lock:
+            batch_timing["finished_at"] = time.time()
 
 
 def persist_result_images(
@@ -4660,7 +4725,7 @@ def run_prepared_account_worker(account: dict[str, Any], prepared_session: ExitS
                 logo_output.replacing = False
             with lock:
                 if cleanup and results:
-                    pending.update(status="PROCESSING", detail="LaMa đang xóa logo")
+                    pending.update(status="PROCESSING", detail="LaMa đang xóa logo", logo_sources=results)
                 else:
                     pending.update(status="DONE", redo_pending=False, detail=f"Hoàn tất {len(results)} ảnh",
                                    result=results[0] if results else "", results=results)
@@ -4770,7 +4835,7 @@ def take_ready_batch_account(account_pool: queue.Queue) -> dict[str, Any] | None
     return None
 
 
-def return_verified_account_to_batch(account: dict[str, Any]) -> None:
+def return_verified_account_to_batch(account: dict[str, Any], *, after_cleanup: bool = False) -> None:
     """Queue a verified profile once the previous worker has released it."""
     account_id = int(account["id"])
     with lock:
@@ -4785,26 +4850,47 @@ def return_verified_account_to_batch(account: dict[str, Any]) -> None:
         ):
             return
         batch_available_accounts.add(account_id)
-        account.update(runtime_state="RESERVE", detail="Đã kiểm tra Flow — trở lại hàng dự phòng")
+        reason = "Đã đóng phiên trình duyệt cũ" if after_cleanup else "Đã kiểm tra Flow"
+        account.update(runtime_state="RESERVE", detail=f"{reason} — trở lại hàng dự phòng")
         batch_account_pool.put(account)
-        add_log(f"{account['name']}: đã kiểm tra Flow; trở lại hàng dự phòng của lượt đang chạy")
+        add_log(f"{account['name']}: {reason} — trở lại hàng dự phòng của lượt đang chạy")
 
 
 def finish_deferred_profile_cleanup(account: dict[str, Any], account_pool: queue.Queue) -> None:
-    """Retry closing a tracked profile off the scheduler slot."""
+    """Keep checking a tracked profile while its batch can still use it."""
+    account_id = int(account["id"])
+    deadline = time.monotonic() + PROFILE_CLEANUP_TIMEOUT_SECONDS
+    closed = False
     try:
-        with account_browser_lock(account):
-            if close_account_runtime(account) and not account.get("needs_check"):
-                account["detail"] = "Đã dọn phiên trình duyệt sau lượt tạo ảnh"
-    except Exception as exc:
-        add_log(f"{account['name']}: chưa khôi phục được profile sau khi dọn nền — {exc}")
+        while True:
+            with lock:
+                if (batch_account_pool is not account_pool or deferred_profile_cleanup.get(account_id) is not account_pool
+                        or stop_event.is_set() or account.get("disabled")):
+                    break
+            try:
+                with account_browser_lock(account):
+                    closed = close_account_runtime(account)
+            except Exception as exc:
+                add_log(f"{account['name']}: chưa khôi phục được profile sau khi dọn nền — {exc}")
+            if closed:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with lock:
+                    if not batch_available_accounts:
+                        add_log(f"{account['name']}: hết thời gian chờ giải phóng phiên trình duyệt cũ")
+                        break
+                remaining = PROFILE_CLEANUP_RETRY_SECONDS
+            if stop_event.wait(min(PROFILE_CLEANUP_RETRY_SECONDS, remaining)):
+                break
     finally:
         with lock:
-            account_id = int(account["id"])
             if deferred_profile_cleanup.get(account_id) is account_pool:
                 deferred_profile_cleanup.pop(account_id, None)
-            if account.get("runtime_state") == "CLEANUP":
-                account["runtime_state"] = "STOPPED" if account.get("disabled") else "STANDBY"
+                if account.get("runtime_state") == "CLEANUP":
+                    account["runtime_state"] = "STOPPED" if account.get("disabled") else "STANDBY"
+                if closed and batch_account_pool is account_pool:
+                    return_verified_account_to_batch(account, after_cleanup=True)
             save_config()
 
 
@@ -4816,7 +4902,8 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
         account = take_ready_batch_account(account_pool)
         if account is None:
             with lock:
-                can_wait = bool(batch_available_accounts) and any(
+                cleanup_pending = any(pool is account_pool for pool in deferred_profile_cleanup.values())
+                can_wait = (bool(batch_available_accounts) or cleanup_pending) and any(
                     job["status"] in {"WAITING", "RETRY", "RUNNING"} for job in image_batch_jobs()
                 )
             if not can_wait:
@@ -4875,6 +4962,9 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
                 account["runtime_state"] = "STOPPED"
             elif deferred_profile_cleanup.get(account_id) is account_pool:
                 account["runtime_state"] = "CLEANUP"
+                if not completed:
+                    account["cooldown_until"] = max(float(account.get("cooldown_until", 0) or 0),
+                                                    time.time() + ACCOUNT_ROTATION_COOLDOWN_SECONDS)
             elif not still_available:
                 account["runtime_state"] = "STANDBY"
             else:
@@ -4914,6 +5004,7 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
 
 def run_batch() -> None:
     global last_global_dispatch_at, batch_report, batch_account_pool, logo_worker
+    global logo_worker_limit
     # The start endpoint clears this before launching the thread. Clearing it
     # here creates a race where an immediate Stop click is silently erased.
     last_global_dispatch_at = 0.0
@@ -4972,13 +5063,18 @@ def run_batch() -> None:
                                 name=f"flow-slot-{slot_no}", daemon=True)
                for slot_no in range(1, active_count + 1)]
     try:
-        with ThreadPoolExecutor(max_workers=logo_threads, thread_name_prefix="lama") as logo_worker:
+        with ThreadPoolExecutor(max_workers=logo_threads, thread_name_prefix="lama") as executor:
+            with lock:
+                logo_worker = executor
+                logo_worker_limit = logo_threads
             for worker in workers:
                 worker.start()
             for worker in workers:
                 worker.join()
     finally:
-        logo_worker = None
+        with lock:
+            logo_worker = None
+            logo_worker_limit = 0
     logo_finalizer.submit(lambda: None).result()
     try:
         (result_output_directory() / ".lama-pending").rmdir()
@@ -5126,9 +5222,16 @@ def safe_audio_name(content: str, index: int, automatic: bool) -> str:
     return f"{index:03d}_{stem or 'audio'}.mp3"
 
 
-def run_audio_split(payload: dict[str, Any], *, detached_manifest: Path | None = None) -> None:
-    status = {"results": [], "running": True} if detached_manifest is not None else audio_state
-    stop = threading.Event() if detached_manifest is not None else audio_stop_event
+def run_audio_split(payload: dict[str, Any], *, detached_manifest: Path | None = None,
+                    stop: threading.Event | None = None) -> None:
+    status = automatic_audio_state if detached_manifest is not None else audio_state
+    if detached_manifest is not None:
+        with audio_lock:
+            status.clear()
+            status.update(results=[], running=True, status="Đang đọc dữ liệu", total=0, progress=0,
+                          warning="", project_root=str(payload["project_root"]), output_dir=str(payload["output_dir"]))
+    if stop is None:
+        stop = threading.Event() if detached_manifest is not None else audio_stop_event
     txt_path = Path(payload["txt_path"])
     srt_path = Path(payload["srt_path"])
     media_path = Path(payload["media_path"])
@@ -5187,6 +5290,9 @@ def run_audio_split(payload: dict[str, Any], *, detached_manifest: Path | None =
             output_path = output_dir / file_name
             if (detached_manifest is not None and manifest_data["segments"][index - 1]["status"] == "AUDIO_DONE"
                     and output_path.is_file() and output_path.stat().st_size > 0):
+                with audio_lock:
+                    status["results"].append(project_audio_result(project_root, manifest_data["segments"][index - 1]))
+                    status["progress"] = index
                 continue
             row = {
                 "id": index,
@@ -5305,6 +5411,10 @@ def pick_file(kind: str):
 def get_audio_state():
     with lock, audio_lock:
         state = {**audio_state, "results": [dict(row) for row in audio_state["results"]]}
+        if automatic_audio_state:
+            state["automatic"] = {
+                **automatic_audio_state, "results": [dict(row) for row in automatic_audio_state["results"]],
+            }
         paths = dict(config.get("audio_input_paths", {}))
         manifest = str(project_state.get("manifest") or config.get("last_project_manifest", ""))
         active_root = project_state.get("root") if project_state.get("loaded") else ""
@@ -5563,6 +5673,13 @@ def image_file_is_valid(path: Path) -> bool:
 
 
 def restore_jobs_from_project(data: dict[str, Any], *, verify_complete: bool = False) -> None:
+    root = Path(project_state["root"])
+    output_count = max(1, min(4, int(config.get("scheduler", {}).get("images_per_prompt", 1) or 1)))
+    restored = read_project_image_jobs(data, root, output_count, verify_complete=verify_complete)
+    apply_restored_image_jobs(data, restored)
+
+
+def read_project_image_jobs(data, root, output_count, *, verify_complete=False):
     def usable_image(path):
         if not image_file_is_valid(path):
             return False
@@ -5577,8 +5694,6 @@ def restore_jobs_from_project(data: dict[str, Any], *, verify_complete: bool = F
         except (OSError, ValueError, SyntaxError):
             return False
 
-    root = Path(project_state["root"])
-    output_count = max(1, min(4, int(config.get("scheduler", {}).get("images_per_prompt", 1) or 1)))
     restored: list[dict[str, Any]] = []
     for item in data.get("segments", []):
         job_id = int(item.get("id", 0))
@@ -5592,17 +5707,33 @@ def restore_jobs_from_project(data: dict[str, Any], *, verify_complete: bool = F
         image_paths = [root / value for value in image_rels]
         valid_paths = [path for path in image_paths if usable_image(path)]
         redo_pending = bool(item.get("redo_pending"))
-        done = len(valid_paths) >= output_count and not redo_pending
+        previous_status = item.get("status")
+        image_dir = root / PROJECT_IMAGE_DIR
+        staging = image_dir / ".lama-pending"
+        sources = [root / value for value in item.get("logo_sources", [])]
+        if not sources and previous_status in {"WAITING", "RETRY", "RUNNING", "PROCESSING", "FAILED"} and not redo_pending:
+            names = ([f"{job_id}.png"] if output_count == 1 else
+                     [f"{job_id}_{index:02d}.png" for index in range(1, output_count + 1)])
+            staged = [staging / name for name in names]
+            if any(path.is_file() for path in staged):
+                sources = [path if path.is_file() else image_dir / path.name for path in staged]
+        if not all(path.resolve().parent in (staging.resolve(), image_dir.resolve()) and usable_image(path)
+                   for path in sources):
+            sources = []
+            item.pop("logo_sources", None)
+        if sources:
+            item["logo_sources"] = [path.relative_to(root).as_posix() for path in sources]
+        done = len(valid_paths) >= output_count and not redo_pending and not sources
         prompt = str(item.get("prompt", item.get("content")) or "").strip()
         if not prompt and not done:
             continue
         item["image"] = image_rels[0]
         item["image_files"] = image_rels
-        previous_status = item.get("status")
-        item["status"] = "DONE" if done else (
+        item["status"] = "PROCESSING" if sources else "DONE" if done else (
             previous_status if previous_status in {"RETRY", "FAILED", "PENDING_AFTER_ACCOUNT_LIMIT"} else "WAITING")
         detail = {
             "DONE": f"Đã có {len(valid_paths)} ảnh trong dự án",
+            "PROCESSING": f"Đã lưu {len(sources)} ảnh · Chờ xóa logo",
             "RETRY": "Chờ thử lại ở cuối hàng đợi",
             "FAILED": "Tạo ảnh lỗi ở lượt trước",
             "PENDING_AFTER_ACCOUNT_LIMIT": "Chờ tạo lại sau khi hết lượt account",
@@ -5618,12 +5749,16 @@ def restore_jobs_from_project(data: dict[str, Any], *, verify_complete: bool = F
             "failed_account_ids": [],
             "retry_ready_at": 0.0,
             "redo_pending": redo_pending,
+            **({"logo_sources": [str(path) for path in sources]} if sources else {}),
             "result": str(valid_paths[0]) if (done or redo_pending) and valid_paths else "",
             "results": [str(path) for path in valid_paths] if done or redo_pending else [],
         })
-    jobs.clear()
-    jobs.extend(sorted(restored, key=lambda item: (item["status"] == "RETRY", item["id"])))
+    return sorted(restored, key=lambda item: (item["status"] == "RETRY", item["id"]))
+
+
+def apply_restored_image_jobs(data, restored):
     write_project_manifest(data, Path(project_state["manifest"]))
+    jobs[:] = restored
 
 
 def restore_last_project() -> bool:
@@ -5673,7 +5808,61 @@ def load_project():
         return jsonify(error=f"Không nạp được dự án: {exc}"), 400
 
 
-def run_video_export() -> None:
+def normalize_video_effects(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("Hiệu ứng video không hợp lệ")
+    if value.get("enabled") is False:
+        return {}
+    zoom = value.get("zoom", "none")
+    entrance = value.get("entrance", "none")
+    if zoom not in ("none", "in", "out") or entrance not in ("none", "blur", "fade"):
+        raise ValueError("Hiệu ứng video không hợp lệ")
+    effects = {}
+    for key, mode, default, label in (
+        ("zoom", zoom, 3, "Zoom"),
+        ("entrance", entrance, 0.5, "Hiệu ứng vào ảnh"),
+    ):
+        if mode == "none":
+            continue
+        try:
+            seconds = float(value.get(f"{key}_seconds", default))
+        except (TypeError, ValueError):
+            raise ValueError(f"{label} cần thời lượng bằng giây") from None
+        if not math.isfinite(seconds) or not 0.1 <= seconds <= 60:
+            raise ValueError(f"{label} cần thời lượng từ 0,1 đến 60 giây")
+        effects.update({key: mode, f"{key}_seconds": seconds})
+    return effects
+
+
+def video_clip_filter(effects):
+    filters = [
+        "scale=1920:1080:force_original_aspect_ratio=decrease",
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black",
+        "setsar=1",
+        "format=yuv420p",
+    ]
+    if zoom := effects.get("zoom"):
+        fraction = f"min(on/(30*{effects['zoom_seconds']:g}),1)"
+        amount = fraction if zoom == "in" else f"(1-{fraction})"
+        filters.extend([
+            "scale=3840:2160",
+            f"zoompan=z='1+0.12*{amount}':x='iw/2-iw/(2*zoom)':y='ih/2-ih/(2*zoom)':d=1:s=1920x1080:fps=30",
+        ])
+    entrance = effects.get("entrance")
+    if entrance == "fade":
+        filters.append(f"fade=t=in:st=0:d={effects['entrance_seconds']:g}")
+    elif entrance == "blur":
+        seconds = effects["entrance_seconds"]
+        filters.append(
+            f"split[sharp][soft];[soft]gblur=sigma=12[blurred];"
+            f"[blurred][sharp]blend=all_expr='A+(B-A)*min(T/{seconds:g},1)':shortest=1"
+        )
+    return ",".join(filters)
+
+
+def run_video_export(effects=None) -> None:
     try:
         manifest_path = Path(project_state["manifest"])
         data = read_project_manifest(manifest_path)
@@ -5694,6 +5883,7 @@ def run_video_export() -> None:
         if not pairs:
             raise ValueError("Dự án chưa có đoạn nào để xuất video")
         output = root / "video_final.mp4"
+        clip_filter = video_clip_filter(effects or {})
         with tempfile.TemporaryDirectory(prefix="ring_video_") as temp_dir_value:
             temp_dir = Path(temp_dir_value)
             clips: list[Path] = []
@@ -5704,7 +5894,7 @@ def run_video_export() -> None:
                 command = [
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-loop", "1", "-framerate", "30",
                     "-i", str(image_path), "-i", str(audio_path),
-                    "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p",
+                    "-vf", clip_filter,
                     "-c:v", "libx264", "-preset", "medium", "-r", "30", "-c:a", "aac", "-b:a", "192k",
                     "-shortest", "-movflags", "+faststart", str(clip),
                 ]
@@ -5752,7 +5942,13 @@ def run_video_export() -> None:
 
 
 @app.post("/api/project/export-video")
-def export_project_video():
+def export_project_video(effects=None):
+    if effects is None and has_request_context():
+        payload = request.get_json(silent=True)
+        try:
+            effects = normalize_video_effects(payload.get("effects") if isinstance(payload, dict) else None)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
     with lock, audio_lock:
         if quick_render_owner not in (None, threading.get_ident()):
             return jsonify(error="Tạo nhanh đang sử dụng dự án hiện tại"), 409
@@ -5766,7 +5962,7 @@ def export_project_video():
             return jsonify(error="Cần tạo đủ tất cả ảnh trước khi xuất video"), 400
         project_state.update(video_running=True, video_status="Đang chuẩn bị xuất video", video_progress=0)
     try:
-        threading.Thread(target=run_video_export, name="video-export", daemon=True).start()
+        threading.Thread(target=run_video_export, args=(effects,), name="video-export", daemon=True).start()
     except Exception:
         with lock:
             project_state.update(video_running=False, video_status="Lỗi: không khởi động được tiến trình xuất video")
@@ -5853,6 +6049,8 @@ def state():
         scheduler.update(
             runtime_version="1.5.1",
             logo_regions={**FLOW_LOGO_REGIONS, **scheduler.get("logo_regions", {})},
+            logo_workers_active=logo_workers_active,
+            logo_worker_limit=logo_worker_limit,
             active_now=len(batch_active_accounts),
             standby_now=max(0, len(batch_available_accounts - batch_active_accounts)),
             running=batch_running,
@@ -6621,6 +6819,7 @@ def prepare_jobs():
             for index, segment in enumerate(manifest_data["segments"], 1):
                 default_image = f"{PROJECT_IMAGE_DIR}/{index}.png"
                 refs = [default_image, segment.get("image"), *(segment.get("image_files") or [])]
+                refs.extend(segment.pop("logo_sources", []))
                 for ref in filter(None, refs):
                     source = (root / ref).resolve()
                     if source.is_relative_to(image_dir) and source.is_file():
@@ -6723,12 +6922,15 @@ def start_image_batch(payload):
             pending_count = sum(j["status"] in {"WAITING", "RETRY"} for j in jobs)
             if not already_running:
                 pending_count += len(retry_jobs)
+        pending_logo = [job for job in jobs if job.get("logo_sources")] if selected is None and not already_running else []
+        generate_remaining = bool(pending_count)
+        pending_count += len(pending_logo)
         if not pending_count:
             if not jobs:
                 return jsonify(error="Hàng đợi đang trống. Hãy bấm Tạo Prompt hoặc nạp dự án đã có prompt."), 400
             return jsonify(error="Hàng đợi không còn ảnh chờ tạo."), 400
         usable_count = len(batch_available_accounts) if already_running else len(eligible_accounts())
-        if not usable_count:
+        if not usable_count and not pending_logo:
             return jsonify(error="Không có account khả dụng; hãy mở Flow và đăng nhập trước"), 400
         if not already_running:
             for job in retry_jobs:
@@ -6747,7 +6949,10 @@ def start_image_batch(payload):
             batch_timing["finished_at"] = 0.0
             # Clear stale cancellation before the worker exists so Stop wins after startup.
             stop_event.clear()
-            if selected is None:
+            if pending_logo:
+                threading.Thread(target=resume_logo_jobs, args=(pending_logo, generate_remaining and bool(usable_count)),
+                                 name="flow-batch", daemon=True).start()
+            elif selected is None:
                 threading.Thread(target=run_batch, name="flow-batch", daemon=True).start()
             else:
                 threading.Thread(target=run_selected_image_batch, args=(selected,),
@@ -6797,9 +7002,11 @@ def job_result_image(job_id: int, image_index: int):
 
 
 quick_render_owner = None
+automatic_prompt_progress: dict[str, dict[str, int]] = {}
 
 
 def prepare_automatic_project(job, update):
+    stop = audio_workflow.automatic_stop
     root = Path(job["project_root"])
     manifest = DATA_DIR / "audio-projects" / job["id"] / PROJECT_MANIFEST
     options = job["options"]
@@ -6807,48 +7014,84 @@ def prepare_automatic_project(job, update):
         payload = {name: job[name] for name in ("txt_path", "srt_path", "media_path")}
         payload.update(project_name=root.name, project_root=str(root), output_dir=str(root / PROJECT_AUDIO_DIR),
                        max_words=options["max_words"], limit_enabled=options["limit_enabled"])
-        run_audio_split(payload, detached_manifest=manifest)
+        run_audio_split(payload, detached_manifest=manifest, stop=stop)
+        if stop.is_set():
+            return
         data = read_project_manifest(manifest)
         if any(row["status"] != "AUDIO_DONE" for row in data["segments"]):
             raise RuntimeError("Một số đoạn tách audio thất bại. Bấm Tiếp tục để chạy lại các đoạn đó.")
         update(job, stage="prompt", manifest=str(manifest))
+    if stop.is_set():
+        return
     data = read_project_manifest(manifest)
     style = options["style"]
     segments = data["segments"]
-    prompts = compose_prompts_for_style([row["content"] for row in segments], style, lambda _: None)
-    for row, prompt in zip(segments, prompts):
-        row.update(prompt=prompt, status="WAITING")
-    data["style"] = style
-    write_project_manifest(data, manifest)
-    update(job, stage="image", manifest=str(manifest))
+    job_id = job["id"]
+    with lock:
+        automatic_prompt_progress[job_id] = {"done": 0, "total": len(segments)}
+
+    def report_progress(completed):
+        with lock:
+            automatic_prompt_progress[job_id]["done"] = completed
+
+    try:
+        prompts = compose_prompts_for_style([row["content"] for row in segments], style, report_progress)
+        for row, prompt in zip(segments, prompts):
+            row.update(prompt=prompt, status="WAITING")
+        data["style"] = style
+        write_project_manifest(data, manifest)
+        update(job, stage="image", manifest=str(manifest))
+    finally:
+        with lock:
+            automatic_prompt_progress.pop(job_id, None)
 
 
 def run_automatic_render(job, update):
     global quick_render_owner
     manifest = Path(job["manifest"])
+    stop = audio_workflow.automatic_stop
     with lock, audio_lock:
+        if stop.is_set():
+            return
         if (audio_state["running"] or project_state.get("video_running") or prompt_progress["active"]
                 or any(thread.name == "flow-batch" for thread in threading.enumerate())):
             raise RuntimeError("Đang có tác vụ thủ công. Bấm Tiếp tục sau khi tác vụ đó hoàn tất.")
         quick_render_owner = threading.get_ident()
     try:
         with lock:
+            previous_root = project_state.get("root")
             data = activate_project(manifest)
-            restore_jobs_from_project(data, verify_complete=True)
+            root = Path(project_state["root"])
+            if project_state["root"] != previous_root:
+                jobs.clear()
+            output_count = max(1, min(4, int(config["scheduler"].get("images_per_prompt", 1) or 1)))
+        restored = read_project_image_jobs(data, root, output_count, verify_complete=True)
+        with lock:
+            apply_restored_image_jobs(data, restored)
         output = Path(job["project_root"]) / "video_final.mp4"
         if data.get("video", {}).get("status") == "DONE" and output.is_file() and output.stat().st_size:
             update(job, stage="done", video=str(output))
             return
         if not jobs or any(item["status"] != "DONE" for item in jobs):
             update(job, stage="image")
-            check_workflow_response(lambda: start_image_batch({}))
+            with lock:
+                if stop.is_set():
+                    return
+                check_workflow_response(lambda: start_image_batch({}))
             batch = next((thread for thread in threading.enumerate() if thread.name == "flow-batch"), None)
             if batch is not None:
                 batch.join()
+            if stop.is_set():
+                return
             if not jobs or any(item["status"] != "DONE" for item in jobs):
-                raise RuntimeError("Chưa tạo đủ ảnh. Kiểm tra hàng đợi ảnh rồi bấm Tiếp tục.")
-        update(job, stage="video")
-        check_workflow_response(export_project_video)
+                done = sum(item["status"] == "DONE" for item in jobs)
+                raise RuntimeError(f"Đã lưu {done}/{len(jobs)} prompt có ảnh. Bấm Tiếp tục để chạy phần còn thiếu.")
+        with lock:
+            if stop.is_set():
+                return
+            update(job, stage="video")
+            effects = normalize_video_effects(job.get("options", {}).get("video_effects"))
+            check_workflow_response(lambda: export_project_video(effects) if effects else export_project_video())
         export = next((thread for thread in threading.enumerate() if thread.name == "video-export"), None)
         if export is not None:
             export.join()
@@ -6873,11 +7116,19 @@ audio_workflow = AudioWorkflow(DATA_DIR / "voice-workflow", PROJECT_OUTPUT_DIR,
 
 @app.get("/api/voice/state")
 def get_voice_state():
+    workflow = audio_workflow.snapshot()
+    first = next((job for job in workflow["jobs"] if job["automatic"] and job["stage"] != "done"), None)
     with lock:
         styles = [{"id": row["id"], "name": row["name"], "local": bool(row.get("local"))}
                   for row in config.get("styles", [])]
         selected_style_id = config.get("selected_style_id", 0)
-    return jsonify({**audio_workflow.snapshot(), "styles": styles, "selected_style_id": selected_style_id})
+        if first and first.get("project_root") == project_state.get("root") and first["stage"] == "image" and jobs:
+            first["image_progress"] = {"done": sum(job["status"] == "DONE" for job in jobs), "total": len(jobs)}
+        if first and first["stage"] == "prompt" and first["id"] in automatic_prompt_progress:
+            first["prompt_progress"] = dict(automatic_prompt_progress[first["id"]])
+        if first and first.get("project_root") == project_state.get("root") and first["stage"] == "video":
+            first["export_progress"] = project_state.get("video_progress", 0)
+    return jsonify({**workflow, "styles": styles, "selected_style_id": selected_style_id})
 
 
 @app.get("/api/voice/catalog")
@@ -6952,21 +7203,40 @@ def move_voice_job(job_id):
 @app.patch("/api/voice/queue/<job_id>")
 def configure_voice_job(job_id):
     payload = request.get_json(silent=True)
-    if not isinstance(payload, dict) or not payload or payload.keys() - {"voice_id", "style_id"}:
+    if not isinstance(payload, dict) or not payload or payload.keys() - {"voice_id", "style_id", "project_parent", "video_effects"}:
         return jsonify(error="Cấu hình file TXT không hợp lệ"), 400
+    try:
+        if "project_parent" in payload:
+            parent = payload["project_parent"]
+            if parent is not None and not isinstance(parent, str):
+                raise ValueError("Thư mục xuất không hợp lệ")
+            parent = Path(parent).resolve() if parent else None
+            if parent is not None and not parent.is_dir():
+                raise ValueError("Nơi xuất dự án không tồn tại")
+            payload["project_parent"] = str(parent) if parent else None
+        if "video_effects" in payload:
+            effects = payload["video_effects"]
+            normalize_video_effects(effects)
+            payload["video_effects"] = effects or {}
+    except (ValueError, OSError) as exc:
+        return jsonify(error=str(exc)), 400
     if "voice_id" in payload:
         voice_id = payload["voice_id"]
         if voice_id is not None and not any(row["id"] == voice_id for row in voice_catalog()):
             return jsonify(error="Giọng đã chọn không hợp lệ"), 400
+    style = None
     if "style_id" in payload:
         style_id = payload["style_id"]
         if style_id is not None and (type(style_id) is not int or style_id < 0):
             return jsonify(error="Style đã chọn không hợp lệ"), 400
-        with lock:
-            if style_id and not any(int(row["id"]) == style_id for row in config.get("styles", [])):
+        if style_id:
+            with lock:
+                style = next((dict(row, id=style_id) for row in config.get("styles", [])
+                              if int(row["id"]) == style_id), None)
+            if style is None:
                 return jsonify(error="Không tìm thấy style"), 404
     try:
-        audio_workflow.configure_job(job_id, payload)
+        audio_workflow.configure_job(job_id, payload, style=style)
     except LookupError as exc:
         return jsonify(error=str(exc)), 404
     except ValueError as exc:
@@ -6979,6 +7249,7 @@ def start_voice_workflow():
     payload = request.get_json(silent=True) or {}
     try:
         automatic = payload.get("automatic") is True
+        video_effects = normalize_video_effects(payload.get("video_effects")) if automatic else {}
         max_words = max(1, min(500, int(payload.get("max_words", 18))))
         parent_value = str(payload.get("project_parent") or "").strip()
         project_parent = Path(parent_value).resolve() if parent_value else None
@@ -6998,9 +7269,19 @@ def start_voice_workflow():
             audio_workflow.start(automatic, {
                 "max_words": max_words, "limit_enabled": payload.get("limit_enabled", True) is True,
                 "style": styles.get(style_id),
+                "video_effects": video_effects,
             }, styles=styles, project_parent=project_parent)
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
+    return jsonify(ok=True)
+
+
+@app.post("/api/voice/stop")
+def stop_voice_workflow():
+    audio_workflow.stop_automatic()
+    with lock:
+        if quick_render_owner is not None and audio_workflow.automatic_stop.is_set():
+            stop_event.set()
     return jsonify(ok=True)
 
 

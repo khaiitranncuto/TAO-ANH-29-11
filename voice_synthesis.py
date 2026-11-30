@@ -151,15 +151,20 @@ def offline_audio(text, engine, voice, destination, progress):
     return cues
 
 
+def voice_output_paths(voice_id, output, audio_destination=None):
+    ext = "mp3" if voice_id.startswith("edge:") else "wav"
+    audio = (output / f"voice.{ext}" if audio_destination is None
+             else audio_destination.parent / f"{audio_destination.name}.{ext}")
+    return audio, output / "voice.srt"
+
+
 def synthesize(text, voice_id, output, progress, *, audio_destination=None):
     engine, _, voice = voice_id.partition(":")
     output.mkdir(parents=True, exist_ok=True)
-    ext = "mp3" if engine == "edge" else "wav"
     if audio_destination is not None and not audio_destination.parent.is_dir():
         raise RuntimeError("Thư mục xuất audio không còn tồn tại")
-    audio = (output / f"voice.{ext}" if audio_destination is None
-             else audio_destination.parent / f"{audio_destination.name}.{ext}")
-    subtitle = output / "voice.srt"
+    audio, subtitle = voice_output_paths(voice_id, output, audio_destination)
+    ext = audio.suffix.lstrip(".")
     audio_tmp = audio.with_name(f"{audio.stem}.tmp.{ext}")
     srt_tmp = output / "voice.tmp.srt"
     try:

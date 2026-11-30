@@ -5,6 +5,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import socket
 import sys
@@ -18,16 +19,67 @@ BASE = f"http://127.0.0.1:{PORT}"
 opener = build_opener(ProxyHandler({}))
 
 
-def request(path, payload=None):
+def request(path, payload=None, *, timeout=3):
     data = json.dumps(payload).encode() if payload is not None else None
     with opener.open(Request(BASE + path, data=data,
-                             headers={"Content-Type": "application/json"}), timeout=3) as response:
+                             headers={"Content-Type": "application/json"}), timeout=timeout) as response:
         return json.load(response)
+
+
+def contain_desktop_process_tree(kernel):
+    """Keep a non-inheritable kill-on-close job open until the launcher exits."""
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+            ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+            ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+            ("scheduling_class", wintypes.DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("basic", BasicLimits), ("io_counters", ctypes.c_uint64 * 6),
+            ("memory_limits", ctypes.c_size_t * 4),
+        ]
+
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimits()
+    limits.basic.flags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess())):
+        error = ctypes.WinError(ctypes.get_last_error())
+        kernel.CloseHandle(job)
+        raise error
+
+
+def start_ollama_if_needed(log_dir):
+    """Reuse an existing Ollama service or start a child owned by this launcher."""
+    try:
+        with opener.open("http://127.0.0.1:11434/api/tags", timeout=2):
+            return
+    except OSError:
+        pass
+    executable = shutil.which("ollama") or log_dir.parent / "Programs" / "Ollama" / "ollama.exe"
+    if Path(executable).is_file():
+        with (log_dir / "desktop-server.log").open("ab") as output:
+            subprocess.Popen([str(executable), "serve"], stdout=output, stderr=output,
+                             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def main():
     global BASE, PORT
     import webview
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Khai.ToolV1Ring.Desktop")
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -51,6 +103,7 @@ def main():
 
     process = None
     try:
+        contain_desktop_process_tree(kernel)
         with socket.socket() as probe:
             try:
                 probe.bind(("127.0.0.1", PORT))
@@ -84,8 +137,6 @@ def main():
                 raise RuntimeError("Chưa kết nối được server sau 90 giây.")
             time.sleep(.2)
 
-        window = webview.create_window(TITLE, html="<html><body style='background:#080d17;color:white'>Đang mở TOOL V1 RING…</body></html>", width=1440, height=920, min_size=(760, 560),
-                                       background_color="#080d17")
         preparation_file = log_dir / "preparation.json"
         try:
             prepared = json.loads(preparation_file.read_text(encoding="utf-8")).get("done") is True
@@ -113,9 +164,10 @@ def main():
                 if self.status().get("done"):
                     window.load_url(BASE)
 
-        if not prepared:
-            preparation_api = Preparation()
-            window.expose(preparation_api.status, preparation_api.retry, preparation_api.open_tool)
+        if prepared:
+            start_ollama_if_needed(log_dir)
+            initial_page = {"url": BASE}
+        else:
             preparation_html = """<!doctype html><html lang="vi"><meta charset="utf-8">
             <style>body{margin:0;background:#0c1220;color:#eef2ff;font:16px Segoe UI;
             display:grid;place-items:center;min-height:100vh}main{max-width:600px;padding:32px}
@@ -134,12 +186,10 @@ def main():
             document.querySelector('#message').textContent=s.message;
             retry.hidden=!s.error;if(s.done){await api.open_tool();return}
             }catch(e){}setTimeout(poll,1500)}poll()});</script></html>"""
-            def show_preparation():
-                window.load_html(preparation_html)
-                preparation_api.retry()
-            window.events.shown += show_preparation
-        else:
-            window.events.shown += lambda: window.load_url(BASE)
+            initial_page = {"html": preparation_html, "js_api": Preparation()}
+
+        window = webview.create_window(TITLE, width=1440, height=920, min_size=(760, 560),
+                                       background_color="#080d17", **initial_page)
 
         def closing():
             try:
@@ -159,6 +209,7 @@ def main():
 
         window.events.closing += closing
         webview.start(gui="edgechromium", private_mode=False,
+                      icon=str(directory / "app.ico"),
                       storage_path=str(log_dir / "desktop-webview"))
         if preparation is not None and preparation.poll() is None:
             preparation.terminate()
@@ -166,7 +217,7 @@ def main():
     finally:
         if process is not None and process.poll() is None:
             try:
-                request("/api/system/shutdown", {})
+                request("/api/system/shutdown", {}, timeout=15)
             except (OSError, ValueError):
                 pass
             process.terminate()

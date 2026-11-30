@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from voice_synthesis import synthesize
+from voice_synthesis import synthesize, voice_output_paths
 
 
 MAX_VOICE_WORKERS = 16
@@ -32,6 +32,8 @@ class AudioWorkflow:
         self.condition = threading.Condition()
         self.running = set()
         self.automatic = False
+        self.automatic_stop = threading.Event()
+        self.automatic_defaults = None
         self.manual = False
         self.worker = None
         self.preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-preview")
@@ -59,6 +61,9 @@ class AudioWorkflow:
         with self.condition:
             data = deepcopy(self.state)
             data["automatic_running"] = self.automatic
+            data["automatic_stopping"] = self.automatic_stop.is_set() and any(
+                job["automatic"] and job["busy"] for job in data["jobs"]
+            )
             data["manual_running"] = self.manual
             for job in data["jobs"]:
                 if not job["automatic"] and job["stage"] == "done":
@@ -101,8 +106,6 @@ class AudioWorkflow:
 
     def add(self, paths, automatic):
         with self.condition:
-            if automatic and (self.automatic or any(job["busy"] for job in self.state["jobs"] if job["automatic"])):
-                raise ValueError("Hãy chờ lượt Tạo nhanh kết thúc trước khi thêm TXT")
             for path in paths:
                 self.state["jobs"].append({
                     "id": uuid.uuid4().hex, "txt_path": str(path), "name": path.name,
@@ -110,6 +113,7 @@ class AudioWorkflow:
                     "busy": False, "error": "",
                 })
             self.save()
+            self.condition.notify_all()
 
     def remove(self, job_id):
         with self.condition:
@@ -132,19 +136,48 @@ class AudioWorkflow:
                 jobs[first], jobs[second] = jobs[second], jobs[first]
                 self.save()
 
-    def configure_job(self, job_id, selection):
+    def configure_job(self, job_id, selection, *, style=None):
         with self.condition:
             job = next((row for row in self.state["jobs"]
                         if row["automatic"] and row["id"] == job_id), None)
             if job is None:
                 raise LookupError("Không tìm thấy file TXT trong hàng đợi")
-            if self.automatic or job["busy"] or job["stage"] != "waiting" or job.get("options"):
+            options = job.get("options")
+            if job["busy"] or job["stage"] == "done":
+                raise ValueError("Chỉ có thể đổi cài đặt khi file TXT chưa chạy hoặc đang tạm dừng")
+            if selection.keys() & {"voice_id", "style_id"} and (job["stage"] != "waiting" or options):
                 raise ValueError("Chỉ có thể đổi giọng và style trước khi file TXT bắt đầu chạy")
+            if "project_parent" in selection and job.get("project_root"):
+                raise ValueError("Thư mục xuất đã được tạo cho file TXT này")
+            if self.automatic and style is not None:
+                self.automatic_defaults[1][style["id"]] = deepcopy(style)
             job.update(selection)
+            if options and "project_parent" in selection:
+                options["output"] = str(selection["project_parent"] or self.default_output)
+            if options and "video_effects" in selection:
+                options["video_effects"] = deepcopy(selection["video_effects"])
             self.save()
+
+    def job_options(self, job, options, styles, project_parent):
+        result = deepcopy(options)
+        if job["automatic"]:
+            project_parent = job.get("project_parent", project_parent)
+            if "video_effects" in job:
+                result["video_effects"] = deepcopy(job["video_effects"])
+        if job["automatic"] and (style_id := job.get("style_id")) is not None:
+            if style_id and style_id not in styles:
+                raise ValueError(f"Style của {job['name']} đã bị xóa. Hãy chọn lại style.")
+            result["style"] = deepcopy(styles[style_id]) if style_id else None
+        result.update(voice=job.get("voice_id") or self.state["voice"],
+                      output=str(project_parent or self.default_output))
+        if not job["automatic"] and self.state["audio_output"]:
+            result["audio_output"] = self.state["audio_output"]
+        return result
 
     def start(self, automatic, options, *, styles=None, project_parent=None):
         with self.condition:
+            if automatic and (self.automatic or any(job["automatic"] and job["busy"] for job in self.state["jobs"])):
+                raise ValueError("Tạo nhanh đang chạy")
             jobs = [job for job in self.state["jobs"] if job["automatic"] == automatic
                     and job["stage"] != "done"]
             if not jobs:
@@ -153,27 +186,27 @@ class AudioWorkflow:
             for job in jobs:
                 if job.get("options"):
                     continue
-                job_options = deepcopy(options)
-                if automatic and (style_id := job.get("style_id")) is not None:
-                    if style_id and style_id not in (styles or {}):
-                        raise ValueError(f"Style của {job['name']} đã bị xóa. Hãy chọn lại style.")
-                    job_options["style"] = deepcopy(styles[style_id]) if style_id else None
-                job_options.update(voice=job.get("voice_id") or self.state["voice"],
-                                   output=str(project_parent or self.default_output))
-                if not automatic and self.state["audio_output"]:
-                    job_options["audio_output"] = self.state["audio_output"]
-                pending.append((job, job_options))
+                pending.append((job, self.job_options(job, options, styles or {}, project_parent)))
             for job, job_options in pending:
                 job["options"] = job_options
             for job in jobs:
                 if not job["busy"]:
                     job["error"] = ""
             if automatic:
+                self.automatic_defaults = (deepcopy(options), deepcopy(styles or {}), project_parent)
+                self.automatic_stop.clear()
                 self.automatic = True
             else:
                 self.manual = True
             self.save()
             self.wake()
+
+    def stop_automatic(self):
+        with self.condition:
+            if self.automatic:
+                self.automatic_stop.set()
+                self.automatic = False
+                self.condition.notify_all()
 
     def preview(self, text, voice, *, cache_sample=False):
         extension = ".mp3" if voice.startswith("edge:") else ".wav"
@@ -229,14 +262,24 @@ class AudioWorkflow:
                 for job in candidates:
                     if sum(kind == "voice" for _, kind in self.running) >= self.state["threads"]:
                         break
-                    if (job["busy"] or job["error"] or not job.get("options")
-                            or job["stage"] not in {"waiting", "voice"}):
+                    if job["busy"] or job["error"] or job["stage"] not in {"waiting", "voice"}:
                         continue
-                    voice = job["options"]["voice"]
+                    options = job.get("options")
+                    if not options:
+                        if not job["automatic"]:
+                            continue
+                        try:
+                            options = self.job_options(job, *self.automatic_defaults)
+                        except ValueError as exc:
+                            self.automatic = False
+                            self.update(job, error=str(exc))
+                            continue
+                    voice = options["voice"]
                     if voice.startswith("edge:"):
                         if self.pending_edge is not None or now < self.next_edge_start:
                             continue
                         self.pending_edge = job["id"]
+                    job["options"] = options
                     self.launch(job, "voice")
                 if ready and first["stage"] in {"split", "prompt"}:
                     self.launch(first, "prepare")
@@ -269,12 +312,19 @@ class AudioWorkflow:
     def work(self, job, kind):
         try:
             if kind == "voice":
-                text = read_voice_text(job["txt_path"])
-                if not text:
-                    raise ValueError("File TXT không có nội dung")
                 options = job["options"]
                 project_name = f"{Path(job['txt_path']).stem[:100]}_{job['id'][:8]}"
                 root = Path(options["output"]) / project_name
+                destination = options.get("audio_output")
+                audio_destination = Path(destination) / project_name if destination else None
+                audio, subtitle = voice_output_paths(options["voice"], root / "00_VOICE", audio_destination)
+                if audio.is_file() and audio.stat().st_size and subtitle.is_file() and subtitle.stat().st_size:
+                    self.update(job, project_root=str(root), media_path=str(audio), srt_path=str(subtitle),
+                                progress=100, stage="split" if job["automatic"] else "done")
+                    return
+                text = read_voice_text(job["txt_path"])
+                if not text:
+                    raise ValueError("File TXT không có nội dung")
                 self.update(job, project_root=str(root), progress=0)
 
                 def progress(value):
@@ -282,10 +332,9 @@ class AudioWorkflow:
                         self.update(job, progress=value)
 
                 self.begin_synthesis(job)
-                destination = options.get("audio_output")
                 if destination:
                     results = synthesize(text, options["voice"], root / "00_VOICE", progress,
-                                         audio_destination=Path(destination) / project_name)
+                                         audio_destination=audio_destination)
                 else:
                     results = synthesize(text, options["voice"], root / "00_VOICE", progress)
                 self.update(job, **results, progress=100, stage="split" if job["automatic"] else "done")

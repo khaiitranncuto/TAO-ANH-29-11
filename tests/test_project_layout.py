@@ -95,6 +95,43 @@ class ProjectLayoutTests(unittest.TestCase):
             self.assertEqual(saved["segments"][0]["image"], "02_IMAGE/1.png")
             self.assertEqual(migrated["segments"][0]["image"], "02_IMAGE/1.png")
 
+    def test_quick_resume_keeps_existing_images_and_finishes_missing_work(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as value, patch.object(app, "save_config"), patch.object(app, "jobs", []):
+            root = Path(value)
+            manifest = root / "prompts.json"
+            data = self.manifest_data()
+            data["segments"] = [
+                {"id": 1, "prompt": "First", "status": "DONE"},
+                {"id": 2, "prompt": "Second", "status": "RUNNING"},
+            ]
+            app.write_project_manifest(data, manifest)
+            image_dir = root / app.PROJECT_IMAGE_DIR
+            image_dir.mkdir()
+            first = image_dir / "1.png"
+            Image.new("RGB", (512, 512)).save(first, compress_level=0)
+            original = first.read_bytes()
+
+            def start_images(_):
+                self.assertEqual([job["status"] for job in app.jobs], ["DONE", "WAITING"])
+                app.jobs[1]["status"] = "DONE"
+                return app.jsonify(ok=True)
+
+            def export_video():
+                (root / "video_final.mp4").write_bytes(b"video")
+                app.project_state["video_progress"] = 100
+                return app.jsonify(ok=True)
+
+            job = {"manifest": str(manifest), "project_root": str(root), "stage": "image"}
+            with patch.dict(app.config["scheduler"], images_per_prompt=1), \
+                    patch.object(app, "start_image_batch", side_effect=start_images), \
+                    patch.object(app, "export_project_video", side_effect=export_video):
+                app.run_automatic_render(job, lambda job, **fields: job.update(fields))
+
+            self.assertEqual(job["stage"], "done")
+            self.assertEqual(first.read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

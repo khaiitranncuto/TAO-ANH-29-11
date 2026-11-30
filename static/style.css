@@ -63,9 +63,13 @@
 .voice-job-settings select,.voice-job-picker summary,.voice-job-value{width:100%;min-width:0;padding:5px 7px;border:1px solid #33415a;border-radius:6px;background:#111a29;color:#f0f4fc;font:inherit}
 .voice-job-picker summary{cursor:pointer;line-height:1.4}
 .voice-job-picker[open] summary{border-color:#7864d4}
-.voice-job-options{max-height:260px;overflow-y:auto;overscroll-behavior:contain;padding:6px;margin-top:4px;border:1px solid #33415a;border-radius:7px;background:#0e1624}
-.voice-job-language{display:grid;gap:3px;padding-top:8px}
-.voice-job-language>strong{padding:3px 5px;color:#aab5ca}
+.voice-job-options{padding:6px;margin-top:4px;border:1px solid #33415a;border-radius:7px;background:#0e1624}
+.voice-job-languages{display:flex;gap:5px;overflow-x:auto;padding:3px 2px;margin:4px 0;scrollbar-width:thin}
+.voice-job-languages button{flex:0 0 auto;white-space:nowrap}
+.voice-job-languages button[aria-pressed=true]{border-color:#8a75df;background:#35285f;color:#f4eeff}
+.voice-job-language-list{max-height:180px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.voice-job-language{display:grid;gap:3px}
+.voice-job-language[hidden]{display:none}
 .voice-job-option{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px}
 .voice-job-options button{min-width:0;padding:5px 7px;font-size:11px}
 .voice-job-choice{width:100%;text-align:left;overflow-wrap:anywhere}
@@ -87,10 +91,13 @@
   min-width: 0;
   margin: 0;
   padding: 14px;
-  border: 1px solid #303c54;
+  border: 2px solid #303c54;
   border-radius: 13px;
   background: linear-gradient(135deg, #171f32, #101725 58%);
 }
+
+#voice-queue .voice-queue-card.is-running { border-color: #f29943; }
+#voice-queue .voice-queue-card.is-waiting { border-color: #3068ad; }
 
 .voice-queue-head, .voice-queue-file, .voice-queue-actions {
   display: flex;
@@ -152,25 +159,31 @@
   display: flex;
   align-items: center;
   justify-self: start;
-  gap: 6px;
+  gap: 9px;
+  min-height: 38px;
+  min-width: 0;
   max-width: 100%;
-  padding: 4px 8px;
+  padding: 8px 12px;
   border-radius: 8px;
   background: #252e40;
   color: #c4ccdf;
-  font-size: 11px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 .voice-queue-status::before {
   content: "";
-  flex: 0 0 6px;
-  height: 6px;
+  flex: 0 0 8px;
+  height: 8px;
   border-radius: 50%;
   background: currentColor;
 }
-.voice-queue-status.is-running { background: #30254b; color: #dac2ff; }
-.voice-queue-status.is-done { background: #15372f; color: #95ddc0; }
-.voice-queue-status.is-error { background: #43252e; color: #ffc0c7; }
+.is-running > .voice-queue-status { background: #422918; color: #ffd2a4; }
+.is-waiting > .voice-queue-status { background: #162f50; color: #bddbff; }
+.is-done > .voice-queue-status { background: #15372f; color: #95ddc0; }
+.is-error > .voice-queue-status { background: #43252e; color: #ffc0c7; }
 .voice-queue-video { overflow-wrap: anywhere; }
 
 .voice-queue-card .voice-job-settings {
@@ -548,3 +561,94 @@ pre { border: 1px solid var(--line); overflow-wrap: anywhere; }
   font-size: 12px;
 }
 #audio-segment-status.is-error { background: #43252e; color: #ffc0c7; overflow-wrap: anywhere; }
+
+.meter {
+  position: relative;
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.meter[hidden], #voice-manual-jobs[hidden], .log-panel[hidden] { display: none; }
+.meter :is(progress, .progress-track, .total-image-progress-track) {
+  display: block;
+  width: 100%;
+  height: 30px;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid #455571;
+  border-radius: 10px;
+  background: #0b1321;
+}
+.meter progress { appearance: none; }
+.meter progress::-webkit-progress-bar { background: transparent; }
+.meter progress::-webkit-progress-value { background: linear-gradient(90deg, #6850d8, #2586b3); }
+.meter progress::-moz-progress-bar { background: linear-gradient(90deg, #6850d8, #2586b3); }
+.meter .total-image-progress-track { display: flex; }
+.meter .meter-value {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: #101929;
+  color: #f4f7ff;
+  font-size: 13px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.video-meter { margin-bottom: 12px; }
+.total-image-progress { gap: 10px; padding: 14px; }
+.total-image-progress > div:first-child > span, .image-progress-stats #image-elapsed-time { font-size: 12px; }
+.total-image-progress strong { font-size: 19px; }
+.image-active-label { margin: 0; color: #ffc07b; font-size: 13px; }
+.image-active-label:empty { display: none; }
+
+.queue-output, .video-export-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.queue-output { color: #b6c4dc; font-size: 13px; overflow-wrap: anywhere; }
+.queue-output-path { flex: 1 1 220px; min-width: 0; }
+.video-effects-dialog {
+  width: min(560px, calc(100% - 24px));
+  padding: 18px;
+  border: 1px solid #455571;
+  border-radius: 13px;
+  background: #111a29;
+  color: #eef3ff;
+}
+.video-effects-dialog::backdrop { background: #050911b3; }
+.video-effects-dialog form { display: grid; gap: 14px; }
+.video-effects-toggle { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+.video-effects-toggle input { width: 17px; height: 17px; accent-color: #9a82ff; }
+.video-effects-actions { display: flex; justify-content: flex-end; }
+.video-effects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px 12px;
+  border: 1px solid #33415a;
+  border-radius: 10px;
+  background: #111a29;
+}
+.video-effects:disabled { opacity: .55; }
+.video-effect { display: flex; flex-wrap: wrap; gap: 8px; }
+.video-effect label { display: grid; gap: 5px; color: #b6c4dc; font-size: 12px; }
+.video-effect :is(select, input) {
+  min-height: 34px;
+  padding: 5px 8px;
+  border: 1px solid #455571;
+  border-radius: 7px;
+  background: #0b1321;
+  color: #f4f7ff;
+  font: inherit;
+}
+.video-effect input { width: 100%; }
+.video-effect input:disabled { opacity: .55; }

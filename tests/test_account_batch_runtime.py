@@ -489,25 +489,38 @@ class AccountBatchRuntimeTests(unittest.TestCase):
         self.assertIs(pool.get_nowait(), verified)
         self.assertTrue(pool.empty())
 
-    def test_deferred_cleanup_finishes_without_opening_another_browser(self):
-        account = {"id": 1, "name": "test", "status": "READY", "runtime_state": "CLEANUP"}
-        pool = queue.Queue()
-        app.jobs[:] = [{"id": 1, "status": "WAITING"}]
-        app.deferred_profile_cleanup[1] = pool
+    def test_deferred_cleanup_requeues_only_after_success_in_same_batch(self):
+        for results, same_batch in [([True], True), ([False, True], True), ([False], True), ([True], False)]:
+            with self.subTest(results=results, same_batch=same_batch):
+                account = {"id": 1, "name": "test", "status": "READY", "runtime_state": "CLEANUP"}
+                pool = queue.Queue()
+                active_pool = pool if same_batch else queue.Queue()
+                app.jobs[:] = [{"id": 1, "status": "WAITING"}]
+                app.batch_available_accounts.clear()
+                app.deferred_profile_cleanup[1] = pool
 
-        with (
-            patch.object(app, "batch_account_pool", pool),
-            patch.object(app, "close_account_runtime", return_value=True) as close,
-            patch.object(app, "open_browser") as open_browser,
-            patch.object(app, "save_config"),
-            patch.object(app, "add_log"),
-        ):
-            app.finish_deferred_profile_cleanup(account, pool)
-        close.assert_called_once_with(account)
-        open_browser.assert_not_called()
-        self.assertTrue(pool.empty())
-        self.assertEqual(account["runtime_state"], "STANDBY")
-        self.assertNotIn(1, app.deferred_profile_cleanup)
+                with (
+                    patch.object(app, "batch_account_pool", active_pool),
+                    patch.object(app, "close_account_runtime", side_effect=results) as close,
+                    patch.object(app, "PROFILE_CLEANUP_RETRY_SECONDS", 0),
+                    patch.object(app, "PROFILE_CLEANUP_TIMEOUT_SECONDS", 0 if results == [False] else 120),
+                    patch.object(app, "open_browser") as open_browser,
+                    patch.object(app, "save_config"),
+                    patch.object(app, "add_log"),
+                ):
+                    app.finish_deferred_profile_cleanup(account, pool)
+                self.assertEqual(close.call_count, len(results) if same_batch else 0)
+                open_browser.assert_not_called()
+                if results[-1] and same_batch:
+                    self.assertIs(pool.get_nowait(), account)
+                    self.assertIn(1, app.batch_available_accounts)
+                    self.assertEqual(account["runtime_state"], "RESERVE")
+                else:
+                    self.assertNotIn(1, app.batch_available_accounts)
+                    self.assertEqual(account["runtime_state"], "STANDBY")
+                self.assertTrue(pool.empty())
+                self.assertTrue(active_pool.empty())
+                self.assertNotIn(1, app.deferred_profile_cleanup)
 
     def test_profile_that_cannot_close_is_not_requeued_to_hang_again(self):
         broken = {"id": 1, "name": "broken", "runtime_state": "ACTIVE", "disabled": False, "status": "READY"}

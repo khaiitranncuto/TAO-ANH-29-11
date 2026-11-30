@@ -106,18 +106,56 @@ def test_automatic_queue_waits_for_previous_video_before_starting_next_voice(tmp
     monkeypatch.setattr("audio_workflow.synthesize", synthesize)
     workflow = AudioWorkflow(tmp_path / "state", tmp_path, prepare, render)
     workflow.settings({"threads": 2, "voice": "kokoro:af_heart"})
-    workflow.add(sources(tmp_path, 2), True)
+    first, second = sources(tmp_path, 2)
+    workflow.add([first], True)
     workflow.start(True, {})
     try:
         assert first_video_started.wait(6)
+        workflow.add([second], True)
+        added = workflow.snapshot()["jobs"][1]
+        style = {"id": 4, "name": "New style"}
+        workflow.configure_job(added["id"], {"voice_id": "kokoro:af_bella", "style_id": 4}, style=style)
         assert not second_voice_started.wait(0.2)
         assert workflow.snapshot()["jobs"][1]["stage"] == "waiting"
         release_first_video.set()
         wait_for(workflow, lambda: all(job["stage"] == "done" for job in workflow.state["jobs"]))
         assert stages == [(name, stage) for name in ("input-0", "input-1")
                           for stage in ("voice", "prepare", "video_done")]
+        assert workflow.snapshot()["jobs"][1]["options"]["voice"] == "kokoro:af_bella"
+        assert workflow.snapshot()["jobs"][1]["options"]["style"] == style
     finally:
         release_first_video.set()
+
+
+def test_stop_automatic_keeps_completed_stage_and_leaves_next_file_waiting(tmp_path, monkeypatch):
+    entered = Event()
+    finish_voice = Event()
+    synthesized = []
+
+    def synthesize(text, voice, output, progress):
+        synthesized.append(text)
+        entered.set()
+        assert finish_voice.wait(6)
+        return {}
+
+    monkeypatch.setattr("audio_workflow.synthesize", synthesize)
+    workflow = AudioWorkflow(tmp_path / "state", tmp_path,
+                             lambda job, update: update(job, stage="image"),
+                             lambda job, update: update(job, stage="done"))
+    workflow.settings({"voice": "kokoro:af_heart"})
+    workflow.add(sources(tmp_path, 2), True)
+    workflow.start(True, {})
+    try:
+        assert entered.wait(6)
+        workflow.stop_automatic()
+        assert workflow.snapshot()["automatic_stopping"]
+    finally:
+        finish_voice.set()
+    wait_for(workflow, lambda: not any(job["busy"] for job in workflow.state["jobs"]))
+    assert [job["stage"] for job in workflow.snapshot()["jobs"]] == ["split", "waiting"]
+    workflow.start(True, {})
+    wait_for(workflow, lambda: all(job["stage"] == "done" for job in workflow.state["jobs"]))
+    assert synthesized == ["input-0", "input-1"]
 
 
 def test_edge_jobs_have_four_seconds_between_starts(tmp_path, monkeypatch):

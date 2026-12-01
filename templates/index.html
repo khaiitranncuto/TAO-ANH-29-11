@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{ app_name }}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='per-txt-output') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='character-references') }}">
 </head>
 <body data-ui-tab="{{ ui_tab_id }}">
   <header class="app-header">
@@ -130,6 +130,19 @@
               <div class="local-style-column">
                 <label for="local-style-guide">Style chung</label>
                 <textarea id="local-style-guide" placeholder="Ví dụ: Tranh màu nước, làng ven sông, ánh sáng dịu, tông màu ấm…"></textarea>
+                <label for="local-style-camera">Góc máy tạo ảnh</label>
+                <select id="local-style-camera">
+                  <option value="auto">AI tự chọn theo lời dẫn</option>
+                  <option value="wide">Toàn cảnh</option>
+                  <option value="medium">Trung cảnh</option>
+                  <option value="close">Cận cảnh</option>
+                  <option value="detail">Đặc tả đồ vật hoặc thao tác</option>
+                  <option value="pov">Góc nhìn nhân vật</option>
+                  <option value="over_shoulder">Qua vai</option>
+                  <option value="high">Góc cao</option>
+                  <option value="low">Góc thấp</option>
+                  <option value="rear">Từ phía sau</option>
+                </select>
               </div>
               <div class="local-style-column">
                 <div id="local-style-characters"></div>
@@ -169,15 +182,15 @@
       <div class="panel-title"><h3>Thiết lập tạo ảnh</h3></div>
       <div class="scheduler-settings">
         <label>Số luồng chạy <input id="active-threads" type="number" min="1" max="10" step="1" value="5" title="Từ 1 đến 10 luồng; số luồng thực tế tối đa bằng số account READY"></label>
+        <label>Số luồng tạo prompt <input id="prompt-threads" type="number" min="1" max="4" step="1" value="2" title="Áp dụng cho lượt tạo prompt Style AI Local tiếp theo"></label>
         <label>Profile bị khóa <select id="profile-clone"><option value="true">Thử profile tạm khi xác nhận bị khóa</option><option value="false">Dừng để kiểm tra</option></select></label>
         <label>Model Flow <select id="flow-model"><option value="auto">Tự động</option><option value="nano-banana-2-lite">Nano Banana 2 Lite</option><option value="nano-banana-2">Nano Banana 2</option><option value="nano-banana-pro">Nano Banana Pro</option></select></label>
         <label>Tỷ lệ ảnh <select id="aspect-ratio"><option value="auto">Tự động</option><option value="16:9">16:9</option><option value="4:3">4:3</option><option value="1:1">1:1</option><option value="3:4">3:4</option><option value="9:16">9:16</option></select></label>
         <label>Ảnh mỗi prompt <select id="images-per-prompt"><option value="1">1 ảnh</option><option value="2">2 ảnh</option><option value="3">3 ảnh</option><option value="4">4 ảnh</option></select></label>
         <label>Chế độ trình duyệt <select id="browser-run-mode"><option value="hidden_desktop">Ẩn nền hoàn toàn</option><option value="minimized_taskbar">Thu nhỏ trên Taskbar</option></select></label>
         <label>Giãn cách Generate (giây) <input id="submit-gap" type="text" inputmode="decimal" value="5" placeholder="5 hoặc 5-8" title="Nhập 5 để chờ ngẫu nhiên 5–8 giây trước khi account tiếp theo nhập prompt. Có thể nhập khoảng riêng từ 5 đến 180 giây."></label>
-        <label>Số luồng xóa logo <select id="logo-cleanup-threads" title="Áp dụng từ lượt tạo ảnh tiếp theo"><option value="1">1 luồng</option><option value="2">2 luồng</option><option value="3">3 luồng</option><option value="4">4 luồng</option><option value="5">5 luồng</option></select></label>
+        <label>Số luồng xóa logo <select id="logo-cleanup-threads"><option value="1">1 luồng</option><option value="2">2 luồng</option><option value="3">3 luồng</option><option value="4">4 luồng</option><option value="5">5 luồng</option></select></label>
         <div class="scheduler-actions">
-          <button id="save-settings" class="primary" type="button">Lưu cấu hình</button>
           <button id="open-logo-region" type="button">Khoanh vùng xóa logo</button>
           <button id="logo-cleanup" type="button" aria-pressed="false" disabled>Tắt xóa logo</button>
         </div>
@@ -257,8 +270,8 @@
   </dialog>
   <div id="toast" role="status"></div>
   <script src="{{ url_for('static', filename='ui-lifecycle.js') }}"></script>
-  <script src="{{ url_for('static', filename='app.js', v='per-txt-output') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v='character-references') }}"></script>
   <script src="{{ url_for('static', filename='logo-region.js', v='logo-toggle') }}"></script>
-  <script src="{{ url_for('static', filename='voice-workflow.js', v='per-txt-output') }}"></script>
+  <script src="{{ url_for('static', filename='voice-workflow.js', v='live-thread-settings') }}"></script>
 </body>
 </html>

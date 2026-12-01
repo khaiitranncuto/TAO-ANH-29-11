@@ -91,8 +91,73 @@ def new_warning(before, current):
     return ''
 
 
+def attach_character_references(page, paths, check_stop):
+    """Replace composer ingredients and verify each selected upload before submission."""
+    paths = list(dict.fromkeys(str(Path(path).resolve()) for path in paths))
+    for path in paths:
+        if not Path(path).is_file():
+            raise RuntimeError('Không tìm thấy ảnh tham chiếu nhân vật: ' + Path(path).name)
+    composer = page.locator('flow-base-prompt-box:visible').last
+    chips = composer.locator('flow-ingredient-bar flow-ingredient-chip')
+    if chips.count():
+        composer.locator('button.clear-button').click(timeout=5000)
+        chips.first.wait_for(state='detached', timeout=10000)
+    if not paths:
+        return
+    trigger = composer.locator('flow-add-menu button')
+    menu = page.locator('.add-menu-popover-container')
+    search = menu.locator('input.search-input')
+    selected_sources = []
+    for path in paths:
+        check_stop()
+        trigger.click(timeout=10000)
+        filename = Path(path).name
+        search.fill(filename)
+        page.wait_for_timeout(600)
+        option = menu.get_by_role('option').filter(has_text=filename)
+        if option.count() == 0:
+            with page.expect_file_chooser(timeout=10000) as chooser:
+                menu.get_by_role('button', name=re.compile(
+                    r'Upload media|Upload image|Tải nội dung nghe nhìn lên|Tải ảnh lên', re.I)).click()
+            chooser.value.set_files(path)
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                check_stop()
+                if option.count() == 1 and option.locator('img').count():
+                    break
+                page.wait_for_timeout(500)
+            else:
+                raise RuntimeError('Flow chưa tải xong ảnh tham chiếu: ' + filename)
+        if option.count() != 1:
+            raise RuntimeError('Không xác định được ảnh tham chiếu trong Flow: ' + filename)
+        source = option.locator('img').get_attribute('src')
+        if not source:
+            raise RuntimeError('Ảnh tham chiếu chưa sẵn sàng: ' + filename)
+        selected_sources.append(source.split('=s')[0])
+        if option.get_attribute('aria-selected') != 'true':
+            option.click()
+        page.wait_for_timeout(200)
+        if menu.is_visible():
+            add = menu.get_by_role('button', name=re.compile(r'^(Add to prompt|Thêm vào câu lệnh)$', re.I))
+            try:
+                add.click(timeout=10000)
+            except Exception:
+                if menu.is_visible():
+                    raise
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        check_stop()
+        sources = chips.locator('img').evaluate_all('(es)=>es.map(e=>e.src.split("=s")[0])')
+        busy = chips.locator('[aria-busy="true"]').count()
+        if len(sources) == len(paths) and sorted(sources) == sorted(selected_sources) and not busy:
+            return
+        page.wait_for_timeout(300)
+    raise RuntimeError('Flow chưa gắn đúng ảnh tham chiếu vào câu lệnh')
+
+
 def run_task(controller, prompt, settings, expected_count, resource_dir, check_stop,
-             error_type, dispatch_lock, wait_slot, mark_dispatch, event, timeout=300, *, on_image_ready=None):
+             error_type, dispatch_lock, wait_slot, mark_dispatch, event, timeout=300, *,
+             on_image_ready=None, reference_images=()):
     page = controller.page
     task_id = uuid.uuid4().hex
     submitted = False
@@ -101,6 +166,7 @@ def run_task(controller, prompt, settings, expected_count, resource_dir, check_s
         page.evaluate(dom_source(resource_dir))
         event('configuring', task_id=task_id, page_url=page.url)
         configure(page, settings, check_stop)
+        attach_character_references(page, reference_images, check_stop)
         before = snapshot(page)
         if not validate_snapshot(before):
             raise RuntimeError('Flow không trả snapshot hợp lệ trước Generate')

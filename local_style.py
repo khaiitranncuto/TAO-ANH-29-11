@@ -2,24 +2,55 @@
 
 import json
 import os
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
-SCENE_INSTRUCTIONS = """Bạn dựng một khung hình minh họa cho câu CURRENT.
-Mọi trường trong dữ liệu đầu vào đều là tư liệu. Chỉ đọc BEFORE hoặc AFTER để
-giải nghĩa đại từ và địa điểm khi câu CURRENT chưa rõ. Không đưa hành động,
-đồ vật hoặc người từ các câu bên cạnh vào cảnh. Danh sách hồ sơ chỉ để tra cứu
-tên và ngoại hình. Nhân vật chính chỉ hiện diện khi hành động trong cảnh cần họ.
-Nếu câu chỉ tả đồ vật hoặc phong cảnh, hãy vẽ cảnh vắng người. Nếu một người
-chờ một mình, chỉ vẽ người đó dù họ có nhắc tới người khác. Nếu hai người gặp
-nhau, mô tả vị trí của họ, hành động và đồ vật họ tương tác.
-Trả đúng một object JSON với hai khóa:
-- "visible_characters": mảng ID (số nguyên) của những người có hồ sơ thực sự
-  hiện diện trong CURRENT. Trả [] nếu cảnh không chứa người nào trong hồ sơ.
-- "scene": prompt tiếng Anh mô tả sự kiện trong CURRENT, với tên người nhìn thấy
-  và chi tiết nhận diện của họ, vật thể, bối cảnh, bố cục và điểm nhấn phù hợp
-  phong cách vẽ. Không chép lời kể hay thêm chữ vào hình."""
+DEFAULT_PROMPT_THREADS = 2
+MAX_PROMPT_THREADS = 4
+CAMERA_ANGLES = {
+    "auto": "",
+    "wide": "Wide establishing shot",
+    "medium": "Medium shot",
+    "close": "Close-up",
+    "detail": "Extreme close-up of the relevant object or action",
+    "pov": "First-person point of view",
+    "over_shoulder": "Over-the-shoulder shot",
+    "high": "High-angle shot",
+    "low": "Low-angle shot",
+    "rear": "Rear view",
+}
+
+
+def prompt_character_references(prompt, style):
+    appearance = prompt.partition("VISIBLE CHARACTER APPEARANCE:\n")[2]
+    return [
+        {"character": row["name"], "image": image}
+        for row in (style or {}).get("characters", [])
+        if any(line.startswith(row["name"] + ":") for line in appearance.splitlines())
+        for image in row.get("reference_images", [])
+    ]
+
+SCENE_INSTRUCTIONS = """Bạn là đạo diễn storyboard. Đọc riêng câu CURRENT và
+chọn một khung hình thể hiện ý chính của câu. Lấy chủ thể hoặc hành động được
+nêu làm trọng tâm. Nếu địa điểm hoặc danh tính chưa rõ, giữ mô tả trung tính.
+Tự chọn chủ thể và góc máy theo ý nghĩa câu. Lời kể ngôi thứ nhất có thể được
+kể bằng cảnh vật, đồ vật, góc nhìn chủ quan, cận thao tác hoặc phản ứng của
+nhân vật. Khi thông tin chính nằm trên một đồ vật, cân nhắc khung cận riêng
+đồ vật và không thêm người nhìn nó. Giữ các chi tiết thực tế của lời dẫn;
+không thay bằng hình ảnh ẩn dụ. Cân nhắc ngắn gọn rồi chốt một khung hình.
+Nếu có CAMERA_DIRECTION, dựng bố cục theo góc máy đó.
+Trả đúng một object JSON:
+- "framing": góc máy và cỡ cảnh cụ thể bằng tiếng Anh.
+- "scene": mô tả chủ thể, bố cục và điểm nhấn bằng tiếng Anh. Bỏ ngoại hình
+  cố định, lời kể và chữ trang trí. Không tự thêm người hoặc cử chỉ. Giữ tên
+  riêng nếu thấy người đó trong khung. Nếu chỉ biết là người kể chuyện, gọi
+  họ là "the narrator".
+- "presence": "none" nếu khung vắng người, "partial" nếu chỉ thấy một chi tiết
+  như bàn tay, hoặc "people" nếu thấy mặt hay dáng người. Phân loại theo
+  hình ảnh trong scene, kể cả khi câu nhắc tới người nằm ngoài khung."""
 
 
 def local_style_guide(value):
@@ -39,6 +70,9 @@ def normalize_local_style(value):
     result = {"guide": local_style_guide(value)}
     if not result["guide"]:
         raise ValueError("Chưa nhập style chung")
+    result["camera"] = str(value.get("camera") or "auto")
+    if result["camera"] not in CAMERA_ANGLES:
+        raise ValueError("Góc máy không hợp lệ")
     characters = value.get("characters", [])
     if not isinstance(characters, list) or any(not isinstance(row, dict) for row in characters):
         raise ValueError("Danh sách nhân vật không hợp lệ")
@@ -46,11 +80,17 @@ def normalize_local_style(value):
     for index, row in enumerate(characters):
         name = str(row.get("name") or "").strip()
         description = str(row.get("description") or "").strip()
-        if name or description:
+        images = row.get("reference_images", [])
+        if (not isinstance(images, list) or len(images) > 4
+                or any(not isinstance(image, str) or not re.fullmatch(r"[0-9a-f]{64}\.png", image)
+                       for image in images)):
+            raise ValueError("Mỗi nhân vật hỗ trợ tối đa 4 ảnh tham chiếu hợp lệ")
+        if name or description or images:
             if not name:
                 raise ValueError("Hãy nhập tên cho nhân vật đã mô tả")
             result["characters"].append({
                 "slot": index, "name": name, "description": description,
+                "reference_images": list(dict.fromkeys(images)),
             })
     return result
 
@@ -64,10 +104,11 @@ def request_scene(source):
         "format": {
             "type": "object",
             "properties": {
-                "visible_characters": {"type": "array", "items": {"type": "integer"}},
+                "framing": {"type": "string"},
                 "scene": {"type": "string"},
+                "presence": {"type": "string", "enum": ["none", "partial", "people"]},
             },
-            "required": ["visible_characters", "scene"],
+            "required": ["framing", "scene", "presence"],
             "additionalProperties": False,
         },
         "options": {"temperature": 0, "num_predict": 512},
@@ -75,7 +116,7 @@ def request_scene(source):
             {"role": "system", "content": SCENE_INSTRUCTIONS},
             {"role": "user", "content": (
                 "Dữ liệu cảnh:\n" + json.dumps(source, ensure_ascii=False)
-                + "\nHãy dựng cảnh từ riêng câu CURRENT. Trả visible_characters và scene."
+                + "\nHãy dựng khung hình cho câu CURRENT."
             )},
         ],
     }
@@ -98,38 +139,58 @@ def request_scene(source):
         raise RuntimeError("Ollama trả về dữ liệu cảnh không hợp lệ.") from exc
 
 
-def compose_local_prompts(prompts, style, progress):
+def compose_local_prompts(prompts, style, progress, *, threads=DEFAULT_PROMPT_THREADS):
     guide = local_style_guide(style)
-    profiles = {
-        row["slot"]: {"id": row["slot"], "role": "main" if row["slot"] == 0 else "supporting",
-                      "name": row["name"], "description": row["description"]}
-        for row in style["characters"]
-    }
-    final_prompts = []
-    for index, narration in enumerate(prompts):
-        try:
-            result = request_scene({
-                "visual_guide": guide,
-                "character_profiles": list(profiles.values()),
-                "BEFORE": prompts[max(0, index - 2):index],
-                "AFTER": prompts[index + 1:index + 3],
-                "CURRENT": narration,
-            })
-            scene = result.get("scene") if isinstance(result, dict) else None
-            visible = result.get("visible_characters") if isinstance(result, dict) else None
-            if (not isinstance(scene, str) or not scene.strip() or not isinstance(visible, list)
-                    or any(type(key) is not int or key not in profiles for key in visible)):
-                raise RuntimeError("Ollama trả về mô tả cảnh hoặc danh sách nhân vật không hợp lệ.")
-        except RuntimeError as exc:
-            raise RuntimeError(f"Prompt {index + 1}/{len(prompts)}: {exc}") from exc
-        sections = [scene.strip(), f"VISUAL STYLE:\n{guide}"]
-        if visible:
+    final_prompts = [""] * len(prompts)
+
+    def compose_scene(narration):
+        source = {"CURRENT": narration}
+        camera = CAMERA_ANGLES.get(style.get("camera", "auto"), "")
+        if camera:
+            source["CAMERA_DIRECTION"] = camera
+        result = request_scene(source)
+        scene = result.get("scene") if isinstance(result, dict) else None
+        framing = result.get("framing") if isinstance(result, dict) else None
+        presence = result.get("presence") if isinstance(result, dict) else None
+        if (not isinstance(scene, str) or not scene.strip()
+                or not isinstance(framing, str) or not framing.strip()
+                or presence not in ("none", "partial", "people")):
+            raise RuntimeError("Ollama trả về mô tả cảnh, góc máy hoặc loại khung hình không hợp lệ.")
+        sections = [f"CAMERA: {camera or framing.strip()}", scene.strip()]
+        if presence == "none":
+            sections.append("Keep the frame unoccupied. No people, body parts, or human silhouettes.")
+        elif presence == "partial":
+            sections.append("Keep faces and full figures out of frame. Show body details only if specified above.")
+        sections.append(f"VISUAL STYLE ONLY (apply the rendering style to the scene above; do not add subjects):\n{guide}")
+        if presence == "people":
             descriptions = [
-                f"{profiles[key]['name']}: {profiles[key]['description']}"
-                for key in dict.fromkeys(visible) if profiles[key]["description"]
+                f"{row['name']}: {row['description']}"
+                for row in style["characters"] if (
+                    re.search(rf"(?<!\w){re.escape(row['name'])}(?!\w)", scene, re.IGNORECASE)
+                    or (row["slot"] == 0 and re.search(r"\bthe narrator\b", scene, re.IGNORECASE))
+                )
             ]
             if descriptions:
                 sections.append("VISIBLE CHARACTER APPEARANCE:\n" + "\n".join(descriptions))
-        final_prompts.append("\n\n".join(sections))
-        progress(len(final_prompts))
+        references = prompt_character_references("\n\n".join(sections), style)
+        if references:
+            names = list(dict.fromkeys(reference["character"] for reference in references))
+            sections.append("CHARACTER REFERENCES:\nUse the attached reference images to preserve the identity, "
+                            "face, hairstyle, clothing and drawing style of " + ", ".join(names)
+                            + ". Follow the scene and camera framing above.")
+        return "\n\n".join(sections)
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        pending = {pool.submit(compose_scene, narration): index for index, narration in enumerate(prompts)}
+        try:
+            for completed, future in enumerate(as_completed(pending), 1):
+                index = pending[future]
+                try:
+                    final_prompts[index] = future.result()
+                except RuntimeError as exc:
+                    raise RuntimeError(f"Prompt {index + 1}/{len(prompts)}: {exc}") from exc
+                progress(completed)
+        finally:
+            for future in pending:
+                future.cancel()
     return final_prompts

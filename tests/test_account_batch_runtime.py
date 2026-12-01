@@ -1,6 +1,12 @@
+import json
 import queue
 import socket
+import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 import app
@@ -583,6 +589,99 @@ class AccountBatchRuntimeTests(unittest.TestCase):
         reset.assert_not_called()
         self.assertEqual([account["pid"] for account in accounts], [1234, 5678])
 
+    def test_saved_thread_changes_resize_the_running_batch_at_prompt_boundaries(self):
+        accounts = [{"id": i, "name": f"account {i}", "status": "READY"} for i in range(1, 6)]
+        jobs = [{"id": i, "prompt": "test", "status": "WAITING"} for i in range(1, 13)]
+        first_prompt_release = threading.Event()
+        remaining_prompts_release = threading.Event()
+        started = queue.Queue()
+
+        def generate(account, prompt, job_id):
+            started.put((app.flow_worker_slot.number, job_id))
+            gate = first_prompt_release if job_id <= 5 else remaining_prompts_release
+            if not gate.wait(10):
+                raise AssertionError("Test did not release the prompt")
+            return [f"{job_id}.png"]
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(app, "DATA_DIR", Path(directory)),
+            patch.object(app, "CONFIG_PATH", Path(directory) / "accounts.json"),
+            patch.object(app, "jobs", jobs),
+            patch.object(app, "stop_event", threading.Event()),
+            patch.object(app, "FLOW_ACCOUNT_SUCCESS_REST_SECONDS", 0),
+            patch.dict(app.config, {"accounts": accounts}),
+            patch.dict(app.config["scheduler"], {"active_threads": 1}),
+            patch.object(app, "eligible_accounts", return_value=accounts),
+            patch.object(app, "open_clean_project", return_value=None),
+            patch.object(app, "close_account_runtime", return_value=True),
+            patch.object(app, "generate_one", side_effect=generate),
+            patch.object(app, "sync_jobs_to_project"),
+            patch.object(app, "BatchReport"),
+            patch.object(app, "result_output_directory", return_value=Path(directory)),
+            patch.object(app, "add_log"),
+        ):
+            client = app.app.test_client()
+            batch = threading.Thread(target=app.run_batch, name="flow-batch", daemon=True)
+            batch.start()
+            try:
+                self.assertEqual(started.get(timeout=5), (1, 1))
+                self.assertEqual(client.post("/api/settings", json={"active_threads": 5}).status_code, 200)
+                additional = [started.get(timeout=5) for _ in range(4)]
+                self.assertCountEqual([slot for slot, _ in additional], [2, 3, 4, 5])
+                self.assertEqual(client.post("/api/settings", json={"active_threads": 2}).status_code, 200)
+                self.assertEqual(client.post("/api/settings", json={"logo_cleanup_threads": 3}).status_code, 200)
+                saved = json.loads(app.CONFIG_PATH.read_text(encoding="utf-8"))["scheduler"]
+                self.assertEqual((saved["active_threads"], saved["logo_cleanup_threads"]), (2, 3))
+                first_prompt_release.set()
+                self.assertCountEqual([started.get(timeout=5)[0] for _ in range(2)], [1, 2])
+                deadline = time.monotonic() + 5
+                while len(app.batch_active_accounts) > 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(app.batch_active_accounts), 2)
+                self.assertTrue(all(job["status"] == "DONE" for job in jobs[:5]))
+            finally:
+                first_prompt_release.set()
+                remaining_prompts_release.set()
+                batch.join(timeout=10)
+            self.assertFalse(batch.is_alive())
+            self.assertTrue(all(job["status"] == "DONE" for job in jobs))
+
+    def test_logo_limit_changes_while_cleanup_workers_are_waiting(self):
+        started = queue.Queue()
+        release = [threading.Event() for _ in range(3)]
+
+        def clean(image, regions, jpeg):
+            started.put(image)
+            if not release[image].wait(5):
+                raise AssertionError("Test did not release logo cleanup")
+            return image
+
+        with (
+            patch.dict(app.config["scheduler"], {"logo_cleanup_threads": 1}),
+            patch.object(app, "clean_image_bytes", side_effect=clean),
+            patch.object(app, "save_config"),
+            ThreadPoolExecutor(max_workers=3) as executor,
+        ):
+            client = app.app.test_client()
+            futures = [executor.submit(app.run_logo_cleanup, image, {}, False) for image in range(3)]
+            try:
+                first = started.get(timeout=3)
+                with self.assertRaises(queue.Empty):
+                    started.get(timeout=0.1)
+                self.assertEqual(client.post("/api/settings", json={"logo_cleanup_threads": 2}).status_code, 200)
+                second = started.get(timeout=3)
+                self.assertEqual(client.post("/api/settings", json={"logo_cleanup_threads": 1}).status_code, 200)
+                release[first].set()
+                self.assertEqual(futures[first].result(timeout=3), first)
+                with self.assertRaises(queue.Empty):
+                    started.get(timeout=0.1)
+                release[second].set()
+                self.assertNotIn(started.get(timeout=3), (first, second))
+            finally:
+                for event in release:
+                    event.set()
+
     def test_start_resets_all_visible_account_counters_before_response(self):
         accounts = [
             {"id": 1, "name": "one", "batch_completed": 9, "batch_failed": 1, "batch_startup_failed": 2, "batch_attempted": True},
@@ -631,6 +730,19 @@ class AccountBatchRuntimeTests(unittest.TestCase):
         self.assertTrue(app.stop_event.is_set())
         self.assertIn("Đang dừng", app.jobs[0]["detail"])
         self.assertIn("Đang dừng", app.config["accounts"][0]["detail"])
+
+    def test_stop_request_pauses_quick_workflow_only_when_it_owns_image_generation(self):
+        for owner in (None, 123):
+            with (
+                self.subTest(owner=owner),
+                patch.object(app, "quick_render_owner", owner),
+                patch.object(app.audio_workflow, "stop_automatic") as stop_automatic,
+                patch.object(app, "add_log"),
+            ):
+                response = app.app.test_client().post("/api/jobs/stop", json={})
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(stop_automatic.call_count, int(owner is not None))
 
     def test_open_action_opens_the_selected_browser_on_taskbar(self):
         account = {

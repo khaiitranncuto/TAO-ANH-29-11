@@ -7,9 +7,21 @@ let refreshRequest=0,appliedRefreshRequest=0;
 let promptLoading=false,imageStarting=false,imageStopping=false;
 let promptCount=0,promptTarget=0,promptCountTimer=null,promptWasPending=false;
 let accountsRenderKey='',jobsRenderKey='',videoExportStarting=false;
-async function api(url,options={}){options.headers={'Content-Type':'application/json',...(options.headers||{})};const r=await fetch(url,options);const data=await r.json();if(!r.ok)throw new Error(data.error||'Yêu cầu thất bại');return data}
+async function api(url,options={}){options.headers={'Content-Type':'application/json',...(options.headers||{})};const r=await fetch(url,options);const data=await r.json();if(!r.ok)throw Object.assign(new Error(data.error||'Yêu cầu thất bại'),{status:r.status});return data}
 function toast(message){const el=$('#toast');el.textContent=message;el.style.display='block';clearTimeout(el.timer);el.timer=setTimeout(()=>el.style.display='none',3500)}
 function esc(value){const e=document.createElement('div');e.textContent=value??'';return e.innerHTML}
+const cameraChoices={auto:'AI / Style',wide:'Toàn cảnh',medium:'Trung cảnh',close:'Cận cảnh',detail:'Đặc tả',pov:'Góc nhìn nhân vật',over_shoulder:'Qua vai',high:'Góc cao',low:'Góc thấp',rear:'Từ phía sau'};
+function renderJobCamera(job){
+ const disabled=['RUNNING','PROCESSING'].includes(job.status)?'disabled':'';
+ const select=`<label>Góc máy <select data-job-camera="${Number(job.id)}" ${disabled}>${Object.entries(cameraChoices).map(([value,label])=>`<option value="${value}" ${(job.camera||'auto')===value?'selected':''}>${esc(label)}</option>`).join('')}</select></label>`;
+ const images=(job.character_references||[]).map(ref=>`<img class="job-reference-image" src="/api/styles/reference-images/${encodeURIComponent(ref.image)}" alt="${esc(ref.character)}" title="${esc(ref.character)}">`).join('');
+ return select+images;
+}
+function renderJobPrompt(prompt,narration){
+ if(!narration)return esc(prompt);
+ const original=`<strong>Lời dẫn gốc</strong>\n${esc(narration)}`;
+ return narration===prompt?original:`${original}\n\n<strong>Prompt tạo ảnh</strong>\n${esc(prompt)}`;
+}
 function formatElapsed(value){const total=Math.max(0,Math.floor(Number(value)||0));const hours=Math.floor(total/3600);const minutes=Math.floor(total%3600/60);const seconds=total%60;return [hours,minutes,seconds].map(number=>String(number).padStart(2,'0')).join(':')}
 function showPercent(id,value){
  const percent=Math.max(0,Math.min(100,Math.round(Number(value)||0)));
@@ -110,13 +122,14 @@ function render(){
  const jobsByNumber=[...state.jobs].sort((first,second)=>first.id-second.id);
  const selectableIds=new Set(jobsByNumber.filter(job=>job.status==='DONE'&&(job.results?.length||job.result)).map(job=>job.id));
  for(const id of redoSelection)if(!selectableIds.has(id))redoSelection.delete(id);
- const nextJobsKey=JSON.stringify(jobsByNumber.map(j=>[j.id,j.prompt,j.account_id,j.status,j.detail,j.result,j.results]));
- if(nextJobsKey!==jobsRenderKey){jobsRenderKey=nextJobsKey;$('#jobs').innerHTML=jobsByNumber.length?jobsByNumber.map(j=>{const resultCount=Array.isArray(j.results)&&j.results.length?j.results.length:(j.result?1:0);const failed=['FAILED','PENDING_AFTER_ACCOUNT_LIMIT'].includes(j.status);const accountName=names[j.account_id];const images=Array.from({length:resultCount},(_,index)=>{const url=`/api/jobs/${encodeURIComponent(j.id)}/images/${index}?v=${encodeURIComponent(j.results?.[index]||j.result||'')}`;return `<a class="job-image" href="${url}" target="_blank" rel="noopener" title="Mở ảnh ${index+1}"><img src="${url}" loading="lazy" alt="Kết quả prompt ${j.id}, ảnh ${index+1}"></a>`}).join('');return `<article class="job-card ${resultCount?'has-result':'no-result'}${failed?' job-failed':''}"><div class="job-card-index">#${j.id}</div><div class="job-card-main">${accountName?`<div class="job-card-head"><strong title="${esc(accountName)}">${esc(accountName)}</strong></div>`:''}<div class="job-prompt-scroll" tabindex="0">${esc(j.prompt)}</div><div class="job-detail">${esc(j.detail)}</div>${images?`<div class="job-image-results"><div class="job-images">${images}</div>${j.status==='DONE'?`<label class="job-redo-choice" title="Chọn tạo lại ảnh"><input type="checkbox" data-redo-id="${j.id}" aria-label="Chọn tạo lại ảnh prompt ${j.id}" ${redoSelection.has(j.id)?'checked':''}></label>`:''}</div>`:'<div class="job-images job-images-empty" aria-hidden="true"></div>'}</div></article>`}).join(''):'<div class="empty-cell">Chưa có prompt trong hàng đợi.</div>'}
+ const narrationFor=job=>job.narration??state.project?.contents?.[job.id-1]??'';
+ const nextJobsKey=JSON.stringify(jobsByNumber.map(j=>[j.id,j.prompt,narrationFor(j),j.character_references,j.camera,j.account_id,j.status,j.detail,j.result,j.results]));
+ if(nextJobsKey!==jobsRenderKey){jobsRenderKey=nextJobsKey;$('#jobs').innerHTML=jobsByNumber.length?jobsByNumber.map(j=>{const resultCount=Array.isArray(j.results)&&j.results.length?j.results.length:(j.result?1:0);const failed=['FAILED','PENDING_AFTER_ACCOUNT_LIMIT'].includes(j.status);const accountName=names[j.account_id];const images=Array.from({length:resultCount},(_,index)=>{const url=`/api/jobs/${encodeURIComponent(j.id)}/images/${index}?v=${encodeURIComponent(j.results?.[index]||j.result||'')}`;return `<a class="job-image" href="${url}" target="_blank" rel="noopener" title="Mở ảnh ${index+1}"><img src="${url}" loading="lazy" alt="Kết quả prompt ${j.id}, ảnh ${index+1}"></a>`}).join('');return `<article class="job-card ${resultCount?'has-result':'no-result'}${failed?' job-failed':''}"><div class="job-card-index">#${j.id}</div><div class="job-card-main"><div class="job-card-head">${accountName?`<strong title="${esc(accountName)}">${esc(accountName)}</strong>`:''}${renderJobCamera(j)}</div><div class="job-prompt-scroll" tabindex="0">${renderJobPrompt(j.prompt,narrationFor(j))}</div><div class="job-detail">${esc(j.detail)}</div>${images?`<div class="job-image-results"><div class="job-images">${images}</div>${j.status==='DONE'?`<label class="job-redo-choice" title="Chọn tạo lại ảnh"><input type="checkbox" data-redo-id="${j.id}" aria-label="Chọn tạo lại ảnh prompt ${j.id}" ${redoSelection.has(j.id)?'checked':''}></label>`:''}</div>`:'<div class="job-images job-images-empty" aria-hidden="true"></div>'}</div></article>`}).join(''):'<div class="empty-cell">Chưa có prompt trong hàng đợi.</div>'}
  renderPromptProgress();
  const logoLimit=state.scheduler.logo_worker_limit;
  const logoSummary=logoLimit&&(state.scheduler.logo_cleanup||state.scheduler.logo_workers_active)
   ?` · Xóa logo ${state.scheduler.logo_workers_active}/${logoLimit} luồng`:'';
- $('#pool-summary').textContent=`Đang chạy ${state.scheduler.active_now||0} · dự phòng ${state.scheduler.standby_now||0}${logoSummary}`;
+ $('#pool-summary').textContent=`Đang chạy ${state.scheduler.active_now||0}/${state.scheduler.active_threads??5} luồng Flow · dự phòng ${state.scheduler.standby_now||0}${logoSummary}`;
  const batchRunning=Boolean(state.scheduler.running),stopRequested=imageStopping||Boolean(state.scheduler.stop_requested);
  const finishingLogo=Boolean(state.scheduler.finishing_logo_after_stop);
  $('#start').disabled=Boolean(automaticAudioJob)||imageStarting||batchRunning||promptLoading||Boolean(state.prompt_progress?.active);
@@ -176,6 +189,13 @@ async function flipStyleMode(){
   styleTurn=null;
  }
 }
+const characterReferenceImages=new WeakMap();
+const characterReferenceUploads=new Set();
+function renderCharacterImages(row){
+ const images=characterReferenceImages.get(row);
+ row.querySelector('[data-character-images]').innerHTML=images.map(image=>
+  `<figure><img src="/api/styles/reference-images/${encodeURIComponent(image)}" alt="Ảnh tham chiếu nhân vật"><button type="button" data-remove-reference="${esc(image)}" aria-label="Bỏ ảnh tham chiếu">×</button></figure>`).join('');
+}
 function addStyleCharacter(main,character={}){
  const row=document.createElement('fieldset');
  row.className='local-style-character';
@@ -183,15 +203,50 @@ function addStyleCharacter(main,character={}){
  row.innerHTML=`<legend>${label}</legend>
   <input type="text" data-character-name aria-label="Tên ${label.toLowerCase()}" placeholder="Tên hoặc cách gọi">
   <textarea data-character-description aria-label="Mô tả ${label.toLowerCase()}" placeholder="Ngoại hình, trang phục, đặc điểm nhận diện"></textarea>
-  ${main?'':'<button type="button" class="danger">Xóa nhân vật</button>'}`;
+  <label class="character-image-picker">Ảnh tham chiếu (tối đa 4 ảnh)<input type="file" accept="image/png,image/jpeg,image/webp" multiple data-character-upload></label>
+  <div class="character-reference-images" data-character-images></div>
+  <span class="detail" data-character-upload-status role="status"></span>
+  ${main?'':'<button type="button" class="danger" data-remove-character>Xóa nhân vật</button>'}`;
  const name=row.querySelector('[data-character-name]');
  name.value=character.name||'';
  row.querySelector('[data-character-description]').value=character.description||'';
- row.querySelector('button')?.addEventListener('click',()=>row.remove());
+ characterReferenceImages.set(row,[...(character.reference_images||[])]);
+ renderCharacterImages(row);
+ row.querySelector('[data-remove-character]')?.addEventListener('click',()=>row.remove());
+ row.querySelector('[data-character-images]').onclick=event=>{
+  const button=event.target.closest('[data-remove-reference]');
+  if(!button)return;
+  characterReferenceImages.set(row,characterReferenceImages.get(row).filter(image=>image!==button.dataset.removeReference));
+  renderCharacterImages(row);
+ };
+ row.querySelector('[data-character-upload]').onchange=async event=>{
+  const field=event.currentTarget, files=[...field.files];
+  const status=row.querySelector('[data-character-upload-status]');
+  if(characterReferenceImages.get(row).length+files.length>4){
+   status.textContent='Mỗi nhân vật tối đa 4 ảnh.';field.value='';return;
+  }
+  field.disabled=true;
+  const work=(async()=>{
+   for(const file of files){
+    status.textContent='Đang lưu ảnh tham chiếu…';
+    const body=new FormData();body.append('image',file);
+    const response=await fetch('/api/styles/reference-images',{method:'POST',body});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||'Không lưu được ảnh');
+    characterReferenceImages.set(row,[...new Set([...characterReferenceImages.get(row),result.image])]);
+    renderCharacterImages(row);
+   }
+   status.textContent='Đã tải ảnh. Bấm Lưu Style để lưu cùng nhân vật.';
+  })();
+  characterReferenceUploads.add(work);
+  try{await work}catch(error){status.textContent=error.message;toast(error.message)}
+  finally{characterReferenceUploads.delete(work);field.disabled=false;field.value=''}
+ };
  $('#local-style-characters').append(row);
  return name;
 }
 function fillLocalStyle(local){
+ $('#local-style-camera').value=local?.camera||'auto';
  $('#local-style-guide').value=local?.guide??[
   local?.setting&&`Phong cảnh: ${local.setting}`,
   local?.art_style&&`Phong cách vẽ: ${local.art_style}`,
@@ -205,9 +260,11 @@ function fillLocalStyle(local){
 function readLocalStyle(){
  return {
   guide:$('#local-style-guide').value,
+  camera:$('#local-style-camera').value,
   characters:Array.from(document.querySelectorAll('.local-style-character'),row=>({
    name:row.querySelector('[data-character-name]').value,
-   description:row.querySelector('[data-character-description]').value
+   description:row.querySelector('[data-character-description]').value,
+   reference_images:characterReferenceImages.get(row)||[]
   }))
  };
 }
@@ -375,7 +432,7 @@ async function refresh(){
   appliedRefreshRequest=request;
   imageSnapshot=image;audioSnapshot=audio;
   scopeProjectViews();
-  if(!pendingSchedulerSettings&&settingsVersion===schedulerSettingsVersion)applySchedulerSettings(state.scheduler);
+  if(settingsVersion===schedulerSettingsVersion)applySchedulerSettings(state.scheduler);
   if(!logoToggleSaving&&logoVersion===logoToggleVersion)renderLogoToggle(state.scheduler.logo_cleanup===true);
   $('#connection').textContent=state.scheduler.runtime_version?`Đã kết nối · ${state.scheduler.runtime_version}`:'Bản cũ — mở lại tool';
   $('#connection').classList.add('online');
@@ -416,6 +473,7 @@ $('#save-style').onclick=async()=>{
  const button=$('#save-style');
  button.disabled=true;
  try{
+  await Promise.all(characterReferenceUploads);
   const payload={id:Number($('#style-id').value)||0,name:$('#style-name').value,content:$('#style-content').value};
   if(localStyleMode)payload.local=readLocalStyle();
   await api('/api/styles',{method:'POST',body:JSON.stringify(payload)});
@@ -442,6 +500,7 @@ $('#export-video').onclick=async()=>{
 const schedulerFields={
  allow_locked_profile_clone:['profile-clone',true],
  active_threads:['active-threads',5],
+ prompt_threads:['prompt-threads',2],
  logo_cleanup_threads:['logo-cleanup-threads',1],
  flow_model:['flow-model','auto'],
  aspect_ratio:['aspect-ratio','auto'],
@@ -449,9 +508,9 @@ const schedulerFields={
  browser_run_mode:['browser-run-mode','hidden_desktop'],
  submit_gap:['submit-gap','5'],
 };
-const schedulerOptionsKey='tool-pending-scheduler-options';
-let pendingSchedulerSettings=readSavedOptions(schedulerOptionsKey);
-let schedulerAutoSaveRequested=Boolean(pendingSchedulerSettings);
+const schedulerOptionsKey='tool-pending-scheduler-fields';
+const pendingSchedulerSettings=readSavedOptions(schedulerOptionsKey)??{};
+let schedulerAutoSaveRequested=Object.keys(pendingSchedulerSettings).length>0;
 let schedulerSettingsVersion=0;
 let schedulerSaveQueue=Promise.resolve();
 const logoToggle=$('#logo-cleanup');
@@ -478,53 +537,65 @@ logoToggle?.addEventListener('click',async()=>{
   logoToggle.disabled=false;
  }
 });
-function applySchedulerSettings(settings){
+function applySchedulerSettings(settings,confirmedKey){
  for(const [key,[id,fallback]] of Object.entries(schedulerFields)){
-  $('#'+id).value=String(settings[key]??fallback);
+  const field=$('#'+id);
+  if(!field)continue;
+  if(document.activeElement!==field||key===confirmedKey)field.value=String(pendingSchedulerSettings[key]??settings[key]??fallback);
  }
 }
-function rememberSchedulerSettings(){
- const options=Object.fromEntries(Object.entries(schedulerFields).map(([key,[id]])=>[key,$('#'+id).value]));
- options.allow_locked_profile_clone=options.allow_locked_profile_clone==='true';
- pendingSchedulerSettings=options;
- writePreference(schedulerOptionsKey,JSON.stringify(options));
- return options;
+function storePendingSchedulerSettings(){
+ writePreference(schedulerOptionsKey,Object.keys(pendingSchedulerSettings).length?JSON.stringify(pendingSchedulerSettings):null);
 }
 function persistSchedulerSettings(){
- const options=pendingSchedulerSettings??rememberSchedulerSettings();
  schedulerAutoSaveRequested=false;
  const save=schedulerSaveQueue.then(async()=>{
-  const result=await api('/api/settings',{method:'POST',body:JSON.stringify(options),keepalive:true});
-  if(options===pendingSchedulerSettings){
-   pendingSchedulerSettings=null;
-   schedulerSettingsVersion++;
-   writePreference(schedulerOptionsKey,null);
-   applySchedulerSettings(result.scheduler);
+  let failure;
+  for(const [key,value] of Object.entries(pendingSchedulerSettings)){
+   if(pendingSchedulerSettings[key]!==value)continue;
+   try{
+    const result=await api('/api/settings',{method:'POST',body:JSON.stringify({[key]:value}),keepalive:true});
+    if(pendingSchedulerSettings[key]===value)delete pendingSchedulerSettings[key];
+    schedulerSettingsVersion++;
+    storePendingSchedulerSettings();
+    applySchedulerSettings(result.scheduler);
+   }catch(error){
+    failure??=error;
+    const rejected=error.status>=400&&error.status<500;
+    if(!rejected)schedulerAutoSaveRequested=true;
+    if(rejected&&pendingSchedulerSettings[key]===value){
+     delete pendingSchedulerSettings[key];
+     storePendingSchedulerSettings();
+     applySchedulerSettings(state.scheduler,key);
+    }
+   }
   }
-  return result;
+  if(failure)throw failure;
  });
  schedulerSaveQueue=save.catch(()=>{});
  return save;
 }
 function autoSaveSchedulerSettings(){
- if(schedulerAutoSaveRequested&&state.scheduler.running===false&&!imageStarting){
+ if(schedulerAutoSaveRequested){
   persistSchedulerSettings().catch(error=>toast(error.message));
  }
 }
-if(pendingSchedulerSettings)applySchedulerSettings(pendingSchedulerSettings);
-for(const [id] of Object.values(schedulerFields)){
+applySchedulerSettings({});
+for(const [key,[id]] of Object.entries(schedulerFields)){
  const field=$('#'+id);
- field.addEventListener('input',()=>{
-  schedulerAutoSaveRequested=false;
-  rememberSchedulerSettings();
- });
+ if(!field)continue;
  field.addEventListener('change',()=>{
-  rememberSchedulerSettings();
-  schedulerAutoSaveRequested=true;
-  autoSaveSchedulerSettings();
+  if(!field.value.trim()||!field.checkValidity()){
+   field.value=String(pendingSchedulerSettings[key]??state.scheduler[key]??schedulerFields[key][1]);
+   field.reportValidity();
+   return;
+  }
+  pendingSchedulerSettings[key]=key==='allow_locked_profile_clone'?field.value==='true':field.value;
+  schedulerSettingsVersion++;
+  storePendingSchedulerSettings();
+  persistSchedulerSettings().catch(error=>toast(error.message));
  });
 }
-$('#save-settings').onclick=async()=>{try{const result=await persistSchedulerSettings();await refresh();toast(`Đã lưu ${result.scheduler.active_threads} luồng tạo ảnh và ${result.scheduler.logo_cleanup_threads} luồng xóa logo cho lượt sau`)}catch(e){toast(e.message)}};
 $('#add-account').onclick=()=>openAccountEditor();
 $('#refresh-all').onclick=async()=>{const button=$('#refresh-all');button.disabled=true;button.textContent='Đang xóa lỗi...';try{const result=await api('/api/accounts/refresh-all',{method:'POST',body:'{}'});accountsRenderKey='';await refresh();toast(`Đã xóa lỗi và thời gian nghỉ cho ${result.refreshed}/${result.total} account`)}catch(e){toast(e.message)}finally{button.disabled=false;button.textContent='Refresh All'}};
 function openAccountEditor(account=null){const select=$('#edit-account-browser');select.innerHTML=state.browsers.map(browser=>`<option value="${esc(browser.key)}" ${browser.installed?'':'disabled'}>${esc(browser.name)}${browser.installed?'':' (chưa cài)'}</option>`).join('');$('#edit-account-id').value=account?.id||'';$('#edit-account-label').value=account?.label||'';$('#edit-account-email').value=account?.email||'';$('#edit-account-proxy').value=account?.proxy||'';$('#edit-account-proxy-username').value=account?.proxy_username||'';const password=$('#edit-account-proxy-password');password.value='';password.placeholder=account?.proxy_password_saved?'Mật khẩu đã lưu — để trống nếu không đổi':'Nhập một lần';select.value=account?.browser_key||state.browsers.find(browser=>browser.installed)?.key||'chrome';$('#account-editor-title').textContent=account?'Sửa Flow':'Thêm account';$('#save-account-open').textContent=account?'Lưu + Mở Flow':'Tạo + Mở đăng nhập';const proxyActions=$('#edit-account-proxy-actions');if(proxyActions){proxyActions.hidden=!account;$('#clear-account-proxy-status').textContent=''}$('#account-editor').showModal();setTimeout(()=>$('#edit-account-label').focus(),0)}
@@ -546,6 +617,7 @@ $('#load').onclick=async()=>{
  $('#start').disabled=true;
  renderPromptProgress();
  try{
+  await persistSchedulerSettings();
   const styleId=Number(state.selected_style_id||0);
   const result=await api('/api/jobs/load',{method:'POST',body:JSON.stringify({prompts:$('#prompts').value,style_id:styleId,reset_images:true})});
   toast(`Đã nạp ${result.count} prompt. Bấm Bắt đầu tạo ảnh để chạy.`);
@@ -563,6 +635,17 @@ function renderRedoButton(){
  button.disabled=Boolean(automaticAudioJob)||!count||imageStarting||promptLoading||Boolean(state.prompt_progress?.active||state.scheduler.running||state.project?.video_running);
  button.textContent=count?`Tạo lại ảnh (${count})`:'Tạo lại ảnh';
 }
+$('#jobs').addEventListener('change',async event=>{
+ const field=event.target.closest('select[data-job-camera]');
+ if(!field)return;
+ field.disabled=true;
+ try{
+  await api(`/api/jobs/${field.dataset.jobCamera}/camera`,{method:'PATCH',body:JSON.stringify({camera:field.value})});
+  jobsRenderKey='';
+  await refresh();
+ }catch(error){toast(error.message);await refresh()}
+ finally{field.disabled=false}
+});
 $('#jobs').addEventListener('change',event=>{
  const input=event.target.closest('input[data-redo-id]');
  if(!input)return;

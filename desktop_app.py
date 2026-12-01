@@ -73,7 +73,8 @@ def start_ollama_if_needed(log_dir):
     if Path(executable).is_file():
         with (log_dir / "desktop-server.log").open("ab") as output:
             subprocess.Popen([str(executable), "serve"], stdout=output, stderr=output,
-                             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                             env={**os.environ, "OLLAMA_NUM_PARALLEL": "4"})
 
 
 def main():

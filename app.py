@@ -37,7 +37,7 @@ from voice_synthesis import voice_catalog
 from runtime_reports import BatchReport
 import flow_direct
 from scene_classifier import SCENE_TYPES, classify_scene, iter_scene_type_batches
-from local_style import compose_local_prompts, normalize_local_style
+from local_style import DEFAULT_PROMPT_THREADS, MAX_PROMPT_THREADS, CAMERA_ANGLES, compose_local_prompts, normalize_local_style, prompt_character_references
 
 
 
@@ -53,6 +53,7 @@ RESULT_DIR = DATA_DIR / "results"
 AUDIO_RESULT_DIR = DATA_DIR / "audio_results"
 LOG_PATH = DATA_DIR / "flowlink-python.log"
 DIAGNOSTIC_DIR = DATA_DIR / "diagnostics"
+CHARACTER_REFERENCE_DIR = DATA_DIR / "character-references"
 WATCHDOG_OWNER_PATH = DATA_DIR / "watchdog-owner.json"
 PROJECT_AUDIO_DIR = "01_AUDIO"
 PROJECT_IMAGE_DIR = "02_IMAGE"
@@ -498,6 +499,10 @@ config.setdefault("scheduler", {})
 config.setdefault("styles", [])
 config.setdefault("selected_style_id", 0)
 MAX_LOGO_CLEANUP_THREADS = 5
+if type(config["scheduler"].get("prompt_threads")) is not int or not (
+    1 <= config["scheduler"]["prompt_threads"] <= MAX_PROMPT_THREADS
+):
+    config["scheduler"]["prompt_threads"] = DEFAULT_PROMPT_THREADS
 if type(config["scheduler"].get("logo_cleanup_threads")) is not int or not (
     1 <= config["scheduler"]["logo_cleanup_threads"] <= MAX_LOGO_CLEANUP_THREADS
 ):
@@ -645,7 +650,15 @@ for _account in config.get("accounts", []):
 def save_config() -> None:
     with lock:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_PATH.parent,
+                                         suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                json.dump(config, file, ensure_ascii=False, indent=2)
+                file.close()
+                temporary.replace(CONFIG_PATH)
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 def compose_flow_prompt(
@@ -2283,7 +2296,9 @@ def desired_browser_desktop_mode(visible: bool = False, minimized: bool = False)
         return "VISIBLE"
     if minimized:
         return "MINIMIZED_TASKBAR"
-    run_mode = str(config.get("scheduler", {}).get("browser_run_mode", "hidden_desktop"))
+    run_mode = getattr(flow_worker_slot, "browser_run_mode", None)
+    if run_mode is None:
+        run_mode = config["scheduler"].get("browser_run_mode", "hidden_desktop")
     return "MINIMIZED_TASKBAR" if run_mode == "minimized_taskbar" else "HIDDEN_DESKTOP"
 
 
@@ -3750,6 +3765,8 @@ def sync_jobs_to_project() -> None:
         if not item:
             continue
         item["prompt"] = job.get("prompt", "")
+        item["character_references"] = job.get("character_references", [])
+        item["camera"] = job.get("camera", "auto")
         item["status"] = job.get("status", "WAITING")
         if job.get("redo_pending") and item["status"] != "DONE":
             item["redo_pending"] = True
@@ -3777,7 +3794,7 @@ def sync_jobs_to_project() -> None:
 
 logo_worker: ThreadPoolExecutor | None = None
 logo_workers_active = 0
-logo_worker_limit = 0
+logo_worker_condition = threading.Condition(lock)
 logo_finalizer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lama-finish")
 logo_output = threading.local()
 
@@ -3877,13 +3894,17 @@ def persist_result_image(
 
 def run_logo_cleanup(image_data, regions, jpeg):
     global logo_workers_active
-    with lock:
+    with logo_worker_condition:
+        logo_worker_condition.wait_for(
+            lambda: logo_workers_active < config["scheduler"].get("logo_cleanup_threads", 1)
+        )
         logo_workers_active += 1
     try:
         return clean_image_bytes(image_data, regions, jpeg)
     finally:
-        with lock:
+        with logo_worker_condition:
             logo_workers_active -= 1
+            logo_worker_condition.notify_all()
 
 
 def queue_logo_cleanup(image_data, output_dir):
@@ -3902,7 +3923,7 @@ def resume_logo_jobs(pending, generate_remaining):
     scheduler = config["scheduler"]
     regions = dict(scheduler.get("logo_regions", {}))
     try:
-        with ThreadPoolExecutor(max_workers=scheduler.get("logo_cleanup_threads", 1), thread_name_prefix="lama") as executor:
+        with ThreadPoolExecutor(max_workers=MAX_LOGO_CLEANUP_THREADS, thread_name_prefix="lama") as executor:
             for job in pending:
                 if stop_event.is_set():
                     break
@@ -4236,6 +4257,24 @@ def _generate_one_locked(account: dict[str, Any], prompt: str, job_id: int, *, p
             return True
 
         early_download = {"on_image_ready": prefetch_image} if getattr(logo_output, "in_batch", False) else {}
+        with lock:
+            queue_job = next((job for job in jobs if int(job["id"]) == job_id), {})
+            references = list(queue_job.get("character_references", []))
+            camera = CAMERA_ANGLES.get(queue_job.get("camera", "auto"), "")
+        reference_paths = []
+        for reference in references:
+            image = reference.get("image", "")
+            if not re.fullmatch(r"[0-9a-f]{64}\.png", image):
+                raise RuntimeError("Ảnh tham chiếu không hợp lệ")
+            reference_paths.append(str(CHARACTER_REFERENCE_DIR / image))
+        if references:
+            assignments = [f"Reference image {index}: {reference['character']}"
+                           for index, reference in enumerate(references, 1)]
+            prompt += "\n\nATTACHED CHARACTER REFERENCES:\n" + "\n".join(assignments)
+        if camera:
+            prompt = re.sub(r"^CAMERA:[^\n]*\n*", "", prompt)
+            prompt = f"CAMERA: {camera}\nFollow this camera framing for the scene.\n\n{prompt}"
+        reference_options = {"reference_images": reference_paths} if reference_paths else {}
         candidates = flow_direct.run_task(
             controller, prompt, {
                 "model": config["scheduler"].get("flow_model", "auto"),
@@ -4243,7 +4282,7 @@ def _generate_one_locked(account: dict[str, Any], prompt: str, job_id: int, *, p
                 "outputCount": output_count,
             }, output_count, APP_RESOURCE_DIR, raise_if_batch_stopped, FlowTaskError,
             generate_dispatch_lock, wait_for_global_dispatch_slot, mark_global_dispatched,
-            track_step, **early_download,
+            track_step, **early_download, **reference_options,
         )
         submitted = True
         report_flow_event("saving", int(account["id"]), job_id)
@@ -4555,6 +4594,7 @@ def active_account_count(total_accounts: int, requested_threads: int) -> int:
 
 
 selected_batch_jobs: frozenset[int] | None = None
+flow_worker_slot = threading.local()
 
 
 def image_batch_jobs():
@@ -4658,6 +4698,9 @@ def run_prepared_account_worker(account: dict[str, Any], prepared_session: ExitS
             add_log(f"{account['name']}: đã Stop; chuyển slot cho account dự phòng")
             return False
         with lock:
+            if getattr(flow_worker_slot, "number", 0) > config["scheduler"]["active_threads"]:
+                flow_worker_slot.retiring = True
+                return True
             now = time.time()
             first_pass_pending = any(
                 j["status"] in {"WAITING", "RUNNING"} and not j.get("retry_count") for j in image_batch_jobs()
@@ -4899,7 +4942,11 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
     is_replacement = False
     waiting_logged = False
     while not stop_event.is_set():
-        account = take_ready_batch_account(account_pool)
+        with lock:
+            if slot_no > config["scheduler"]["active_threads"]:
+                return
+            account = take_ready_batch_account(account_pool)
+            browser_run_mode = config["scheduler"].get("browser_run_mode", "hidden_desktop")
         if account is None:
             with lock:
                 cleanup_pending = any(pool is account_pool for pool in deferred_profile_cleanup.values())
@@ -4921,6 +4968,9 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
         else:
             add_log(f"Luồng {slot_no}: kích hoạt {account['name']}")
         report_flow_event("account_activated", account_id, slot=slot_no, replacement=is_replacement)
+        flow_worker_slot.number = slot_no
+        flow_worker_slot.retiring = False
+        flow_worker_slot.browser_run_mode = browser_run_mode
         try:
             completed = run_account_worker(account)
         except Exception as exc:
@@ -4934,6 +4984,11 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
                 account, "WORKER_CRASH", f"CẦN KIỂM TRA — worker lỗi ngoài dự kiến: {exc}", status="READY"
             )
             add_log(f"Luồng {slot_no}: worker {account['name']} lỗi ngoài dự kiến — {exc}")
+        finally:
+            retiring = flow_worker_slot.retiring
+            del flow_worker_slot.number
+            del flow_worker_slot.retiring
+            del flow_worker_slot.browser_run_mode
         # Give the old profile a bounded attempt to close. Failed profiles
         # stay out of the queue while cleanup continues in the background.
         with lock:
@@ -4969,7 +5024,10 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
                 account["runtime_state"] = "STANDBY"
             else:
                 account["runtime_state"] = "STANDBY"
-                if not completed:
+                if retiring:
+                    account.update(runtime_state="RESERVE", detail="Đang chờ ở vòng account dự phòng")
+                    account_pool.put(account)
+                elif not completed:
                     account.update(
                         cooldown_until=max(
                             float(account.get("cooldown_until", 0) or 0),
@@ -5004,7 +5062,6 @@ def run_worker_slot(slot_no: int, account_pool: queue.Queue) -> None:
 
 def run_batch() -> None:
     global last_global_dispatch_at, batch_report, batch_account_pool, logo_worker
-    global logo_worker_limit
     # The start endpoint clears this before launching the thread. Clearing it
     # here creates a race where an immediate Stop click is silently erased.
     last_global_dispatch_at = 0.0
@@ -5026,7 +5083,6 @@ def run_batch() -> None:
             min(MAX_ACTIVE_THREADS, int(config.get("scheduler", {}).get("active_threads", DEFAULT_ACTIVE_THREADS))),
         )
         active_count = active_account_count(len(usable), requested_threads)
-        logo_threads = config["scheduler"].get("logo_cleanup_threads", 1)
         batch_active_accounts.clear()
         batch_available_accounts.clear()
         batch_available_accounts.update(int(a["id"]) for a in usable)
@@ -5059,22 +5115,36 @@ def run_batch() -> None:
         f"Bắt đầu với {active_count}/{len(usable)} account chạy; "
         f"{max(0, len(usable) - active_count)} account dự phòng theo cấu hình luồng"
     )
-    workers = [threading.Thread(target=run_worker_slot, args=(slot_no, account_pool),
-                                name=f"flow-slot-{slot_no}", daemon=True)
-               for slot_no in range(1, active_count + 1)]
+    workers = {}
+
+    def start_slot(slot_no):
+        worker = threading.Thread(target=run_worker_slot, args=(slot_no, account_pool),
+                                  name=f"flow-slot-{slot_no}", daemon=True)
+        workers[slot_no] = worker
+        worker.start()
+
     try:
-        with ThreadPoolExecutor(max_workers=logo_threads, thread_name_prefix="lama") as executor:
+        with ThreadPoolExecutor(max_workers=MAX_LOGO_CLEANUP_THREADS, thread_name_prefix="lama") as executor:
             with lock:
                 logo_worker = executor
-                logo_worker_limit = logo_threads
-            for worker in workers:
-                worker.start()
-            for worker in workers:
-                worker.join()
+            for slot_no in range(1, active_count + 1):
+                start_slot(slot_no)
+            while alive := {slot for slot, worker in workers.items() if worker.is_alive()}:
+                with lock:
+                    if not stop_event.is_set() and any(
+                        job["status"] in {"WAITING", "RETRY"} for job in image_batch_jobs()
+                    ):
+                        target = active_account_count(len(batch_available_accounts), config["scheduler"]["active_threads"])
+                        # Count retiring workers until they release their profiles.
+                        capacity = max(0, target - len(alive))
+                        missing = [slot for slot in range(1, config["scheduler"]["active_threads"] + 1)
+                                   if slot not in alive]
+                        for slot_no in missing[:capacity]:
+                            start_slot(slot_no)
+                workers[next(iter(alive))].join(timeout=0.25)
     finally:
         with lock:
             logo_worker = None
-            logo_worker_limit = 0
     logo_finalizer.submit(lambda: None).result()
     try:
         (result_output_directory() / ".lama-pending").rmdir()
@@ -5741,6 +5811,10 @@ def read_project_image_jobs(data, root, output_count, *, verify_complete=False):
         restored.append({
             "id": job_id,
             "prompt": prompt,
+            "narration": str(item.get("content") or ""),
+            "character_references": item.get("character_references", prompt_character_references(
+                prompt, (data.get("style") or {}).get("local"))),
+            "camera": item.get("camera", "auto"),
             "status": item["status"],
             "account_id": 0,
             "detail": detail,
@@ -6050,7 +6124,7 @@ def state():
             runtime_version="1.5.1",
             logo_regions={**FLOW_LOGO_REGIONS, **scheduler.get("logo_regions", {})},
             logo_workers_active=logo_workers_active,
-            logo_worker_limit=logo_worker_limit,
+            logo_worker_limit=scheduler.get("logo_cleanup_threads", 1) if batch_running else 0,
             active_now=len(batch_active_accounts),
             standby_now=max(0, len(batch_available_accounts - batch_active_accounts)),
             running=batch_running,
@@ -6080,6 +6154,55 @@ def latest_batch_report():
     return send_from_directory(path.parent, path.name, as_attachment=True)
 
 
+@app.post("/api/styles/reference-images")
+def upload_character_reference():
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    upload = request.files.get("image")
+    if upload is None:
+        return jsonify(error="Hãy chọn ảnh tham chiếu"), 400
+    raw = upload.stream.read(20 * 1024 * 1024 + 1)
+    if len(raw) > 20 * 1024 * 1024:
+        return jsonify(error="Ảnh tham chiếu tối đa 20 MB"), 400
+    import io
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.width * source.height > 16_000_000:
+                return jsonify(error="Ảnh tham chiếu tối đa 16 triệu điểm ảnh"), 400
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+            output = io.BytesIO()
+            image.save(output, format="PNG")
+            data = output.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        return jsonify(error="Không đọc được ảnh tham chiếu"), 400
+    filename = hashlib.sha256(data).hexdigest() + ".png"
+    CHARACTER_REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+    destination = CHARACTER_REFERENCE_DIR / filename
+    with tempfile.NamedTemporaryFile(dir=CHARACTER_REFERENCE_DIR, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(data)
+            file.close()
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return jsonify(image=filename, url=f"/api/styles/reference-images/{filename}")
+
+
+@app.get("/api/styles/reference-images/<filename>")
+def character_reference_image(filename):
+    if not re.fullmatch(r"[0-9a-f]{64}\.png", filename):
+        return jsonify(error="Ảnh tham chiếu không hợp lệ"), 404
+    return send_from_directory(CHARACTER_REFERENCE_DIR, filename)
+
+
+def validate_character_references(local):
+    for character in (local or {}).get("characters", []):
+        for image in character.get("reference_images", []):
+            if not (CHARACTER_REFERENCE_DIR / image).is_file():
+                raise ValueError(f"Không tìm thấy ảnh tham chiếu của {character['name']}. Hãy chọn lại ảnh.")
+
+
 @app.post("/api/styles")
 def save_style():
     payload = request.get_json(silent=True) or {}
@@ -6091,6 +6214,7 @@ def save_style():
     if payload.get("local") is not None:
         try:
             local = normalize_local_style(payload["local"])
+            validate_character_references(local)
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
         content = local["guide"]
@@ -6168,6 +6292,11 @@ def set_logo_cleanup():
 @app.post("/api/settings")
 def update_settings():
     payload = request.get_json(silent=True) or {}
+    with lock:
+        return update_scheduler_settings(payload)
+
+
+def update_scheduler_settings(payload):
     if payload.get("runtime_engine", "playwright") != "playwright":
         return jsonify(error="Tool chỉ hỗ trợ Playwright trực tiếp"), 400
     clone_enabled = payload.get("allow_locked_profile_clone", config.get("scheduler", {}).get("allow_locked_profile_clone", True))
@@ -6184,9 +6313,6 @@ def update_settings():
     browser_run_mode = str(
         payload.get("browser_run_mode", config.get("scheduler", {}).get("browser_run_mode", "hidden_desktop"))
     ).strip()
-    if (browser_run_mode != config.get("scheduler", {}).get("browser_run_mode", "hidden_desktop") and
-            any(t.name == "flow-batch" and t.is_alive() for t in threading.enumerate())):
-        return jsonify(error="Hãy dừng batch trước khi đổi giữa Taskbar và desktop ẩn"), 409
     try:
         images_per_prompt = int(payload.get("images_per_prompt", config.get("scheduler", {}).get("images_per_prompt", 1)))
     except (TypeError, ValueError):
@@ -6211,6 +6337,12 @@ def update_settings():
             logo_threads = int(logo_threads)
         if type(logo_threads) is not int or not 1 <= logo_threads <= MAX_LOGO_CLEANUP_THREADS:
             return jsonify(error=f"Số luồng xóa logo phải là số nguyên từ 1 đến {MAX_LOGO_CLEANUP_THREADS}"), 400
+        prompt_threads = payload.get("prompt_threads", scheduler.get("prompt_threads", DEFAULT_PROMPT_THREADS))
+        if isinstance(prompt_threads, str) and prompt_threads in ("1", "2", "3", "4"):
+            prompt_threads = int(prompt_threads)
+        if type(prompt_threads) is not int or not 1 <= prompt_threads <= MAX_PROMPT_THREADS:
+            return jsonify(error=f"Số luồng tạo prompt phải là số nguyên từ 1 đến {MAX_PROMPT_THREADS}"), 400
+        scheduler["prompt_threads"] = prompt_threads
         scheduler["logo_cleanup_threads"] = logo_threads
         scheduler["active_threads"] = active_threads
         scheduler["submit_gap"] = submit_gap
@@ -6221,7 +6353,8 @@ def update_settings():
         scheduler["runtime_engine"] = "playwright"
         scheduler["allow_locked_profile_clone"] = clone_enabled
         save_config()
-    return jsonify(scheduler=scheduler)
+        logo_worker_condition.notify_all()
+    return jsonify(scheduler=dict(scheduler))
 
 
 @app.post("/api/accounts")
@@ -6771,7 +6904,9 @@ def compose_project_prompts(prompts, style_content, progress):
 
 def compose_prompts_for_style(prompts, style, progress):
     if style and style.get("local"):
-        return compose_local_prompts(prompts, style["local"], progress)
+        with lock:
+            threads = config["scheduler"].get("prompt_threads", DEFAULT_PROMPT_THREADS)
+        return compose_local_prompts(prompts, style["local"], progress, threads=threads)
     return compose_project_prompts(prompts, str(style.get("content", "")) if style else "", progress)
 
 
@@ -6861,10 +6996,16 @@ def prepare_jobs():
                     results = [str(path) for path in valid_paths[:output_count]]
                     status, detail, result = "DONE", f"Đã có {len(results)} ảnh trong dự án", results[0]
                 segment["status"] = status
-            jobs.append({"id": i, "prompt": prompt, "status": status, "account_id": 0,
+            narration = manifest_data["segments"][i - 1].get("content") if manifest_data is not None else prompts[i - 1]
+            jobs.append({"id": i, "prompt": prompt, "narration": str(narration or ""), "status": status, "account_id": 0,
+                         "character_references": prompt_character_references(prompt, (style or {}).get("local")),
+                         "camera": "auto",
                          "detail": detail, "retry_count": 0, "retry_round": 0, "failed_account_ids": [],
                          "retry_ready_at": 0.0, "result": result, "results": results})
-        if manifest_data is not None and manifest_path is not None and not reset_images:
+            if manifest_data is not None:
+                manifest_data["segments"][i - 1]["character_references"] = jobs[-1]["character_references"]
+                manifest_data["segments"][i - 1]["camera"] = "auto"
+        if manifest_data is not None and manifest_path is not None:
             write_project_manifest(manifest_data, manifest_path)
         if manifest_data is not None and manifest_path is not None and "project_root" in manifest_data:
             root = Path(project_state["root"])
@@ -6960,10 +7101,28 @@ def start_image_batch(payload):
     return jsonify(ok=True, pending=pending_count, accounts=usable_count)
 
 
+@app.patch("/api/jobs/<int:job_id>/camera")
+def update_job_camera(job_id):
+    camera = (request.get_json(silent=True) or {}).get("camera", "auto")
+    if camera not in CAMERA_ANGLES:
+        return jsonify(error="Góc máy không hợp lệ"), 400
+    with lock:
+        job = next((item for item in jobs if item["id"] == job_id), None)
+        if job is None:
+            return jsonify(error="Không tìm thấy prompt"), 404
+        if job.get("status") in {"RUNNING", "PROCESSING"}:
+            return jsonify(error="Hãy đợi prompt đang chạy hoàn tất để đổi góc máy"), 409
+        job["camera"] = camera
+        sync_jobs_to_project()
+    return jsonify(ok=True, camera=camera)
+
+
 @app.post("/api/jobs/stop")
 def stop_jobs():
-    stop_event.set()
     with lock:
+        if quick_render_owner is not None:
+            audio_workflow.stop_automatic()
+        stop_event.set()
         running_jobs = 0
         for job in jobs:
             if job.get("status") == "RUNNING":
@@ -7037,7 +7196,8 @@ def prepare_automatic_project(job, update):
     try:
         prompts = compose_prompts_for_style([row["content"] for row in segments], style, report_progress)
         for row, prompt in zip(segments, prompts):
-            row.update(prompt=prompt, status="WAITING")
+            row.update(prompt=prompt, status="WAITING", camera="auto",
+                       character_references=prompt_character_references(prompt, (style or {}).get("local")))
         data["style"] = style
         write_project_manifest(data, manifest)
         update(job, stage="image", manifest=str(manifest))

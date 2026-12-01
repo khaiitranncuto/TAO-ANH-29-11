@@ -66,7 +66,8 @@ def prepare(report):
         urlopen("http://127.0.0.1:11434/api/tags", timeout=3).close()
     except OSError:
         subprocess.Popen([ollama, "serve"], creationflags=subprocess.CREATE_NO_WINDOW,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env={**os.environ, "OLLAMA_NUM_PARALLEL": "4"})
         for _ in range(30):
             try:
                 urlopen("http://127.0.0.1:11434/api/tags", timeout=2).close()

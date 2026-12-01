@@ -1,12 +1,65 @@
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import app
+from local_style import compose_local_prompts
 
 
 class PromptCompositionTests(unittest.TestCase):
+    def test_local_storyboard_parallelizes_independent_lines_and_keeps_their_order(self):
+        style = {"guide": "Muted 2D colors", "characters": [
+            {"slot": 0, "name": "Jack", "description": "Dusty teal shirt"},
+        ]}
+        plans = {
+            "Street": {"framing": "Wide shot", "presence": "none",
+             "scene": "Rain glistens on the empty street."},
+            "Meal box": {"framing": "Insert shot", "presence": "partial",
+             "scene": "Jack's hand places a meal box on the shelf."},
+            "Reaction": {"framing": "Reaction close-up", "presence": "people",
+             "scene": "Jack frowns."},
+        }
+        other_prompt_finished = Event()
+        progress = []
+
+        def scene(source):
+            narration = source["CURRENT"]
+            if narration == "Street":
+                self.assertTrue(other_prompt_finished.wait(3))
+            return plans[narration]
+
+        def report(completed):
+            progress.append(completed)
+            other_prompt_finished.set()
+
+        with patch("local_style.request_scene", side_effect=scene) as plan:
+            prompts = compose_local_prompts(list(plans), style, report, threads=2)
+        self.assertEqual(progress, [1, 2, 3])
+        self.assertCountEqual([call.args[0] for call in plan.call_args_list],
+                              [{"CURRENT": narration} for narration in plans])
+        self.assertIn("No people", prompts[0])
+        self.assertIn("Keep faces and full figures out of frame", prompts[1])
+        self.assertTrue(all("Dusty teal shirt" not in prompt for prompt in prompts[:2]))
+        self.assertIn("Jack: Dusty teal shirt", prompts[2])
+
+    def test_configured_prompt_threads_are_saved_and_used_for_local_style(self):
+        with (
+            patch.dict(app.config["scheduler"]),
+            patch.object(app, "save_config"),
+            patch.object(app, "compose_local_prompts") as compose,
+        ):
+            client = app.app.test_client()
+            response = client.post("/api/settings", json={"prompt_threads": "3"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json["scheduler"]["prompt_threads"], 3)
+            self.assertEqual(client.post("/api/settings", json={"prompt_threads": 5}).status_code, 400)
+            style = {"guide": "Muted 2D colors", "characters": []}
+            progress = []
+            app.compose_prompts_for_style(["Street"], {"local": style}, progress.append)
+            compose.assert_called_once_with(["Street"], style, progress.append, threads=3)
+
     def test_reopen_and_start_images_use_saved_prompts_without_classification(self):
         old_jobs = list(app.jobs)
         saved_prompt = "AUDIO CONTENT:\nScene type: emotion\nLời dẫn đã phân loại"

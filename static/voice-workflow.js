@@ -8,6 +8,7 @@
  let automaticStarting=false;
  let automaticStopPending=false;
  let manualVoiceInput=null;
+ let voiceThreadsSave=null, voiceThreadsVersion=0;
 
  function settings(payload){
   const save=settingsQueue.then(()=>post('/api/voice/settings',payload));
@@ -213,24 +214,25 @@
   const queued=workflow.jobs.filter(job=>job.automatic);
   const nextAutomatic=queued.find(job=>job.stage!=='done');
   const automatic=nextAutomatic&&(workflow.automatic_running||nextAutomatic.options||nextAutomatic.error)?nextAutomatic:null;
-  const current=automatic?null:manual.find(job=>job.id===selectedManual)??manual.at(-1);
-  showAutomaticAudioInputs(automatic);
+  const locked=workflow.automatic_running||queued.some(job=>job.busy);
+  const activeAutomatic=locked?automatic:null;
+  const current=activeAutomatic?null:manual.find(job=>job.id===selectedManual)??manual.at(-1);
+  showAutomaticAudioInputs(activeAutomatic);
   const stageProgress=automatic?automaticStageProgress(automatic):null;
   const automaticVoice=voices.find(voice=>voice.id===automatic?.options?.voice);
   const voiceInput=$('#voice-txt');
-  if(automatic){
+  if(activeAutomatic){
    manualVoiceInput??=voiceInput.value;
    voiceInput.value=automatic.txt_path??'';
   }else if(manualVoiceInput!==null){
    voiceInput.value=manualVoiceInput;
    manualVoiceInput=null;
   }
-  $('#voice-pick').disabled=Boolean(automatic);
-  $('#voice-manual-jobs').hidden=Boolean(automatic);
+  $('#voice-pick').disabled=Boolean(activeAutomatic);
+  $('#voice-manual-jobs').hidden=Boolean(activeAutomatic);
   transfer=current?.transfer_ready?current:null;
   const restored=queued.some(job=>job.stage!=='done'&&(job.options||job.error));
   const waiting=queued.some(job=>job.stage!=='done');
-  const locked=workflow.automatic_running||queued.some(job=>job.busy);
   const activeVoice=voices.find(voice=>voice.id===workflow.voice);
   $('#voice-selected').textContent=activeVoice?`${activeVoice.name} · ${activeVoice.engine}`:'Chưa chọn giọng';
   const deferred=manual.some(job=>job.stage!=='done'&&!job.busy&&(job.error||!workflow.manual_running));
@@ -239,17 +241,20 @@
   const stopping=automaticStopPending||workflow.automatic_stopping;
   $('#voice-stop').disabled=stopping||!workflow.automatic_running;
   $('#voice-stop').textContent=stopping?'Đang dừng…':'Dừng';
-  $('#voice-manual-continue').disabled=Boolean(automatic)||!deferred;
-  $('#voice-create').disabled=Boolean(automatic)||!voiceInput.value||!activeVoice;
-  $('#voice-transfer').disabled=!transfer||Boolean(automatic);
-  showPercent('voice-progress',current?.progress);
-  $('#voice-progress').parentElement.hidden=Boolean(automatic);
-  $('#voice-status').hidden=Boolean(automatic&&!current);
-  $('#voice-status').textContent=current
-   ?`${current.name} · ${current.error||stageLabels[current.stage]} · ${current.progress}%`
+  $('#voice-manual-continue').disabled=Boolean(activeAutomatic)||!deferred;
+  $('#voice-create').disabled=Boolean(activeAutomatic)||!voiceInput.value||!activeVoice;
+  $('#voice-transfer').disabled=!transfer||Boolean(activeAutomatic);
+  const voiceJob=activeAutomatic??current??automatic??queued.findLast(job=>job.stage==='done');
+  const voiceFinished=voiceJob?.progress===100;
+  const voiceStage=voiceFinished?'Đã tạo giọng':voiceJob?.error||stageLabels[voiceJob?.stage];
+  const voiceStopping=automatic&&stopping&&!voiceFinished?'Đang dừng · ':'';
+  showPercent('voice-progress',voiceJob?.progress);
+  $('#voice-status').textContent=voiceJob
+   ?`${voiceJob.name} · ${voiceStopping}${voiceStage} · ${voiceJob.progress}%`
    :'Chưa tạo giọng';
-  $('#voice-automatic').hidden=!automatic;
-  if(automatic){
+  const showAutomaticStage=automatic&&automatic.stage!=='waiting'&&automatic.stage!=='voice';
+  $('#voice-automatic').hidden=!showAutomaticStage;
+  if(showAutomaticStage){
    const progress=$('#voice-automatic-progress');
    showPercent('voice-automatic-progress',stageProgress.percent);
    progress.setAttribute('aria-label',`Tiến độ ${stageLabels[automatic.stage]}`);
@@ -264,7 +269,7 @@
    ?`Giọng đang chọn: ${activeVoice.name} · ${activeVoice.engine} · ${workflow.threads} luồng`:'';
   $('#voice-output').value=workflow.audio_output??'';
   $('#voice-output-clear').disabled=!$('#voice-output').value;
-  if(document.activeElement!==$('#voice-threads'))$('#voice-threads').value=workflow.threads;
+  if(!voiceThreadsSave&&document.activeElement!==$('#voice-threads'))$('#voice-threads').value=workflow.threads;
   const styles=workflow.styles??[];
   const favorites=new Set(workflow.favorites);
   const groups=groupVoices(favorites);
@@ -325,9 +330,11 @@
 
  async function refreshVoice(){
   const version=++refreshVersion;
+  const threadsVersion=voiceThreadsVersion;
   const result=await api('/api/voice/state');
   if(version<appliedRefreshVersion)return;
   appliedRefreshVersion=version;
+  if(workflow&&threadsVersion!==voiceThreadsVersion)result.threads=workflow.threads;
   workflow=result;
   render();
  }
@@ -343,9 +350,8 @@
  }
 
  async function start(automatic, paths){
-  const threads=Number($('#voice-threads').value);
-  if(automatic&&pendingSchedulerSettings)await persistSchedulerSettings();
-  await settings({threads});
+  if(automatic)await persistSchedulerSettings();
+  if(voiceThreadsSave)await voiceThreadsSave;
   await post('/api/voice/start',{
    automatic,paths,project_parent:automatic?undefined:$('#project-parent').value,
    max_words:Number($('#max-words').value),limit_enabled:$('#limit-enabled').checked
@@ -370,8 +376,26 @@
  });
  $('#voice-output-clear').onclick=event=>action(event.currentTarget,()=>settings({audio_output:''}));
  $('#voice-threads').onchange=async()=>{
-  try{await settings({threads:Number($('#voice-threads').value)});await refreshVoice()}
-  catch(error){toast(error.message)}
+  const field=$('#voice-threads');
+  if(!field.value||!field.checkValidity()){
+   field.value=workflow.threads;
+   return;
+  }
+  const threads=field.valueAsNumber;
+  const save=settings({threads});
+  voiceThreadsSave=save;
+  try{
+   await save;
+   if(save===voiceThreadsSave)workflow.threads=threads;
+  }
+  catch(error){if(save===voiceThreadsSave)toast(error.message)}
+  finally{
+   if(save===voiceThreadsSave){
+    voiceThreadsSave=null;
+    voiceThreadsVersion++;
+    await refreshVoice().catch(error=>toast(error.message));
+   }
+  }
  };
  $('#voice-queue-add').onclick=event=>action(event.currentTarget,async()=>{
   const {paths}=await choose('txt-list');
